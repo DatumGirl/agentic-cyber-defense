@@ -1,0 +1,73 @@
+{
+  "scenario": "Data Exfiltration Attack",
+  "description": "Simulated attack involving unauthorized access from malicious IP, lateral movement to database, and data exfiltration attempt",
+  "events": [
+    {
+      "id": "evt-001",
+      "source": "guardduty",
+      "event_type": "UnauthorizedAccess:IAMUser/MaliciousIPCaller",
+      "severity": 8.0,
+      "timestamp": "2024-01-15T10:30:00Z",
+      "source_ip": "198.51.100.42",
+      "destination_ip": "10.0.1.50",
+      "account_id": "123456789012",
+      "region": "us-east-1",
+      "resource_id": "i-web-prod-001",
+      "resource_type": "EC2Instance",
+      "description": "API calls from known malicious IP address detected. The IP 198.51.100.42 has been associated with threat actor activities.",
+      "confidence": 0.92
+    },
+    {
+      "id": "evt-002",
+      "source": "vpc_flow_logs",
+      "event_type": "LateralMovement:InternalReconnaissance",
+      "severity": 7.5,
+      "timestamp": "2024-01-15T10:32:00Z",
+      "source_ip": "10.0.1.50",
+      "destination_ip": "10.0.2.100",
+      "srcaddr": "10.0.1.50",
+      "dstaddr": "10.0.2.100",
+      "account_id": "123456789012",
+      "region": "us-east-1",
+      "resource_id": "i-db-prod-001",
+      "description": "Unusual connection pattern detected from web server to database server outside normal application traffic patterns.",
+      "confidence": 0.85
+    },
+    {
+      "id": "evt-003",
+      "source": "cloudtrail",
+      "event_type": "DescribeSecurityGroups",
+      "eventName": "DescribeSecurityGroups",
+      "severity": 5.0,
+      "timestamp": "2024-01-15T10:33:00Z",
+      "source_ip": "10.0.1.50",
+      "account_id": "123456789012",
+      "region": "us-east-1",
+      "resource_id": "i-web-prod-001",
+      "description": "Security group enumeration detected from compromised host.",
+      "confidence": 0.78
+    },
+    {
+      "id": "evt-004",
+      "source": "guardduty",
+      "event_type": "Exfiltration:S3/MaliciousIPCaller",
+      "severity": 9.0,
+      "timestamp": "2024-01-15T10:35:00Z",
+      "source_ip": "10.0.1.50",
+      "destination_ip": "198.51.100.42",
+      "account_id": "123456789012",
+      "region": "us-east-1",
+      "resource_id": "i-web-prod-001",
+      "description": "Data exfiltration attempt detected. Large volume of data being transferred to external IP.",
+      "confidence": 0.95
+    }
+  ],
+  "expected_results": {
+    "attacks_detected": 2,
+    "primary_tactic": "TA0010",
+    "affected_assets": ["i-web-prod-001", "i-db-prod-001"],
+    "crown_jewels_at_risk": ["i-db-prod-001"],
+    "isolation_required": true,
+    "approval_required_for": ["i-db-prod-001"]
+  }
+}

@@ -1,1 +1,304 @@
-# agentic-cyber-defense
+# Agentic AI Cybersecurity Incident Response System
+
+A production-quality, scalable agentic AI system for automated cybersecurity incident response. Built with LangGraph for agent orchestration, AWS for runtime infrastructure, and Databricks for the data/lakehouse layer.
+
+## Overview
+
+This system provides automated detection, classification, and response to security incidents with built-in guardrails and human-in-the-loop approval for critical actions.
+
+```
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                     Security Event Flow                                      │
+├─────────────────────────────────────────────────────────────────────────────┤
+│                                                                             │
+│  GuardDuty ──┐                                                              │
+│              │     ┌──────────┐    ┌─────────────────────────────────────┐  │
+│  CloudTrail ─┼────▶│EventBridge├───▶│          LangGraph Agent            │  │
+│              │     └──────────┘    │                                     │  │
+│  VPC Logs ───┘                     │  Ingest → Detect → Graph → Plan     │  │
+│                                    │     │                      │        │  │
+│                                    │     ▼                      ▼        │  │
+│                                    │  Isolate ← Approve ← Guardrail     │  │
+│                                    │     │                               │  │
+│                                    │     ▼                               │  │
+│                                    │  Notify → Audit                     │  │
+│                                    └─────────────────────────────────────┘  │
+│                                                                             │
+└─────────────────────────────────────────────────────────────────────────────┘
+```
+
+## Features
+
+- **Attack Identification**: Classify attacks using MITRE ATT&CK framework with confidence scoring
+- **Attack Graph Building**: Map lateral movement paths, vulnerabilities, and blast radius
+- **Device Criticality Tiering**: Categorize assets as Crown Jewels vs Low Priority
+- **Automated Isolation**: Network isolation via Security Groups, NACLs, or SSM
+- **Human-in-the-Loop**: LangGraph interrupt for Crown Jewel approval
+- **Guardrails**: Policy checks, rate limits, dry-run mode, rollback capability
+- **Security**: Prompt injection defense, PII redaction, audit trail
+
+## Architecture
+
+```mermaid
+flowchart LR
+    subgraph Sources
+        GD[GuardDuty]
+        CT[CloudTrail]
+        VF[VPC Flow Logs]
+    end
+    
+    subgraph Ingestion
+        EB[EventBridge]
+        SQS[SQS]
+    end
+    
+    subgraph Agent[LangGraph Agent]
+        IN[Ingest]
+        DET[Detect]
+        GR[Graph]
+        PRI[Prioritize]
+        PLAN[Plan]
+        GUARD[Guardrail]
+        APP[Approve]
+        ISO[Isolate]
+        NOT[Notify]
+        AUD[Audit]
+    end
+    
+    subgraph Actions
+        SG[Security Groups]
+        SNS[SNS]
+        SLACK[Slack]
+    end
+    
+    GD --> EB
+    CT --> EB
+    VF --> EB
+    EB --> SQS
+    SQS --> IN
+    IN --> DET --> GR --> PRI --> PLAN --> GUARD --> APP --> ISO --> NOT --> AUD
+    ISO --> SG
+    NOT --> SNS
+    NOT --> SLACK
+```
+
+## Quick Start
+
+### Prerequisites
+
+- Python 3.10+
+- pip
+
+### Installation
+
+```bash
+# Clone the repository
+git clone https://github.com/your-org/agentic-cyber-defense.git
+cd agentic-cyber-defense
+
+# Install dependencies
+pip install -e .
+
+# Or for development
+pip install -e ".[dev]"
+```
+
+### Run the Demo
+
+The demo runs with mock adapters - no AWS or Databricks credentials required.
+
+```bash
+# Using make
+make demo
+
+# Or directly
+PYTHONPATH=src python -m agentic_cyber_defense.demo
+```
+
+### Run Tests
+
+```bash
+make test
+```
+
+## Project Structure
+
+```
+├── src/agentic_cyber_defense/
+│   ├── agents/                 # LangGraph agent and nodes
+│   │   ├── incident_response_agent.py
+│   │   └── nodes.py           # Pipeline nodes
+│   ├── adapters/              # AWS and Databricks adapters
+│   │   ├── aws_adapter.py
+│   │   ├── databricks_adapter.py
+│   │   └── notification_adapter.py
+│   ├── models/                # Pydantic data models
+│   │   ├── security_event.py
+│   │   ├── attack.py
+│   │   ├── asset.py
+│   │   ├── attack_graph.py
+│   │   ├── isolation.py
+│   │   ├── mitigation.py
+│   │   ├── approval.py
+│   │   ├── audit.py
+│   │   └── graph_state.py
+│   ├── llm/                   # LLM provider abstraction
+│   │   ├── bedrock.py
+│   │   ├── fake.py
+│   │   └── router.py
+│   ├── guardrails/            # Safety and policy checks
+│   │   ├── policy.py
+│   │   ├── rate_limiter.py
+│   │   ├── validators.py
+│   │   └── approval.py
+│   └── utils/
+├── docs/
+│   ├── system-design.md       # Architecture documentation
+│   └── data-models.md         # Data model documentation
+├── infra/terraform/           # AWS infrastructure
+├── tests/                     # pytest test suite
+├── sample_data/               # Sample attack scenarios
+├── SKILLS.md                  # Agent skills documentation
+└── README.md
+```
+
+## Configuration
+
+### Environment Variables
+
+```bash
+# AWS Configuration
+export AWS_REGION=us-east-1
+export QUARANTINE_SG_ID=sg-xxxxxxxxx
+
+# Databricks Configuration
+export DATABRICKS_HOST=https://your-workspace.cloud.databricks.com
+export DATABRICKS_TOKEN=your-token
+
+# LLM Configuration
+export LLM_PROVIDER=bedrock
+export COST_BUDGET_USD=10.0
+
+# Pipeline Configuration
+export DRY_RUN=false
+export CONFIDENCE_THRESHOLD=0.7
+
+# Notifications
+export SLACK_WEBHOOK_URL=https://hooks.slack.com/...
+export PAGERDUTY_API_KEY=your-key
+```
+
+### Using Real AWS/Databricks
+
+```python
+from agentic_cyber_defense.agents import IncidentResponseAgent
+from agentic_cyber_defense.llm import BedrockProvider
+from agentic_cyber_defense.adapters import AWSAdapter, DatabricksAdapter
+
+# Initialize with real adapters
+agent = IncidentResponseAgent(
+    llm_provider=BedrockProvider(region="us-east-1"),
+    aws_adapter=RealAWSAdapter(),  # Implement for production
+    databricks_adapter=RealDatabricksAdapter(),  # Implement for production
+    dry_run=False
+)
+
+# Process security events
+result = await agent.run(events)
+```
+
+## Guardrails
+
+The system enforces multiple guardrails:
+
+| Guardrail | Description |
+|-----------|-------------|
+| Action Allow-list | Only pre-approved action types permitted |
+| Crown Jewel Protection | Mandatory human approval for critical assets |
+| Blast Radius Check | Approval required when >70% blast radius |
+| Confidence Threshold | Approval required when confidence <70% |
+| Rate Limits | Max 10 isolations/minute |
+| Dry-run Mode | Preview all changes before execution |
+| Prompt Injection Defense | Input sanitization on all log content |
+| PII Redaction | Automatic redaction before LLM processing |
+
+## Cost Optimization
+
+The system uses tiered model routing to minimize costs:
+
+| Tier | Model | Use Case | Cost/1K tokens |
+|------|-------|----------|----------------|
+| Rules | None | Simple patterns | $0 |
+| Small | Claude Instant | Standard classification | $0.0008 |
+| Medium | Claude 3 Haiku | Complex analysis | $0.00025 |
+| Large | Claude 3 Sonnet | Critical decisions | $0.003 |
+
+Estimated cost: ~$10-15 per 1000 incidents processed.
+
+## Infrastructure Deployment
+
+### Terraform
+
+```bash
+cd infra/terraform
+
+# Initialize
+terraform init
+
+# Plan
+terraform plan
+
+# Apply
+terraform apply
+```
+
+This creates:
+- VPC with public/private subnets
+- ECS Fargate cluster
+- SQS queues with dead-letter
+- EventBridge rules for GuardDuty
+- DynamoDB for state checkpoints
+- SNS topic for notifications
+- Quarantine security group
+- IAM roles with least privilege
+
+## Testing
+
+```bash
+# Run all tests
+make test
+
+# Run with coverage
+make test-cov
+
+# Run specific test file
+make test-file FILE=tests/test_models.py
+
+# Run tests matching pattern
+make test-pattern PATTERN="test_crown"
+```
+
+## Documentation
+
+- [System Design](docs/system-design.md) - Architecture, diagrams, cost/latency analysis
+- [Data Models](docs/data-models.md) - Pydantic models and Delta table schemas
+- [Skills](SKILLS.md) - Agent capabilities documentation
+
+## Mocked Components
+
+For the demo and tests, these components use mock implementations:
+
+| Component | Mock Behavior |
+|-----------|---------------|
+| AWS EC2/VPC | Simulated security group operations |
+| AWS SSM | Simulated command execution |
+| AWS SNS | Logs notifications to console |
+| Databricks | Returns sample asset/vulnerability data |
+| Bedrock LLM | Returns contextual fake responses |
+
+To use real services, implement the abstract adapter interfaces or configure with real credentials.
+
+## Support
+
+For issues or questions, please open an issue on GitHub:
+https://github.com/your-org/agentic-cyber-defense/issues
