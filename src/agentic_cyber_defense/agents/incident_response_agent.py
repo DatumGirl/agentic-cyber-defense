@@ -4,19 +4,21 @@ Main LangGraph incident response agent.
 Orchestrates the full incident response pipeline with:
 - Event-driven processing
 - Tiered model routing
-- Human-in-the-loop approval
-- State checkpointing
+- Human-in-the-loop approval with LangGraph interrupt()
+- State checkpointing (MemorySaver locally, DynamoDB/Postgres for AWS)
+- Resume with Command(resume=...) for approval decisions
 """
 
 import uuid
 from datetime import datetime
-from typing import Dict, Any, Optional, Callable, List
+from typing import Dict, Any, Optional, Callable, List, Union
 from enum import Enum
 
 from langgraph.graph import StateGraph, END
 from langgraph.checkpoint.memory import MemorySaver
+from langgraph.types import Command
 
-from ..models import GraphState, PipelinePhase
+from ..models import GraphState, PipelinePhase, ApprovalResumePayload
 from ..llm import LLMProvider, FakeLLMProvider
 from ..adapters import AWSAdapter, DatabricksAdapter, NotificationAdapter
 from ..adapters import MockAWSAdapter, MockDatabricksAdapter, MockNotificationAdapter
@@ -66,7 +68,8 @@ class IncidentResponseAgent:
         dry_run: bool = False,
         confidence_threshold: float = 0.7,
         use_checkpointing: bool = True,
-        approval_callback: Optional[Callable] = None
+        approval_callback: Optional[Callable] = None,
+        simulate_approval: bool = False
     ):
         """
         Initialize incident response agent.
@@ -80,6 +83,7 @@ class IncidentResponseAgent:
             confidence_threshold: Minimum confidence for automatic actions
             use_checkpointing: If True, enable state checkpointing
             approval_callback: Callback for handling approval requests
+            simulate_approval: If True, auto-approve instead of interrupt (for demos/tests)
         """
         # Use mock adapters if none provided
         self.llm = llm_provider or FakeLLMProvider()
@@ -90,6 +94,7 @@ class IncidentResponseAgent:
         self.dry_run = dry_run
         self.confidence_threshold = confidence_threshold
         self.approval_callback = approval_callback
+        self.simulate_approval = simulate_approval
         
         # Initialize nodes
         self._init_nodes()
@@ -120,7 +125,11 @@ class IncidentResponseAgent:
         self.prioritize_node = PrioritizeNode(**node_kwargs)
         self.plan_node = PlanMitigationNode(**node_kwargs)
         self.guardrail_node = GuardrailCheckNode(**node_kwargs)
-        self.approval_node = HumanApprovalNode(**node_kwargs)
+        # Pass simulate_approval to control interrupt behavior
+        self.approval_node = HumanApprovalNode(
+            simulate_approval=self.simulate_approval,
+            **node_kwargs
+        )
         self.isolate_node = IsolateNode(**node_kwargs)
         self.notify_node = NotifyNode(**node_kwargs)
         self.audit_node = AuditNode(**node_kwargs)
@@ -205,21 +214,24 @@ class IncidentResponseAgent:
     async def run(
         self,
         raw_events: List[Dict[str, Any]],
-        config: Optional[Dict[str, Any]] = None
-    ) -> GraphState:
+        config: Optional[Dict[str, Any]] = None,
+        thread_id: Optional[str] = None
+    ) -> Union[GraphState, Dict[str, Any]]:
         """
         Run the incident response pipeline.
         
         Args:
             raw_events: Raw security events to process
             config: Optional configuration overrides
+            thread_id: Optional thread ID for resuming interrupted runs
             
         Returns:
-            Final GraphState with results
+            Final GraphState with results, or interrupt info if paused
         """
         # Initialize state
+        run_id = thread_id or f"run-{uuid.uuid4().hex[:12]}"
         initial_state = GraphState(
-            run_id=f"run-{uuid.uuid4().hex[:12]}",
+            run_id=run_id,
             raw_events=raw_events,
             dry_run=self.dry_run,
             confidence_threshold=self.confidence_threshold,
@@ -229,7 +241,7 @@ class IncidentResponseAgent:
         # Set up config for checkpointing
         run_config = {
             "configurable": {
-                "thread_id": initial_state.run_id
+                "thread_id": run_id
             }
         }
         if config:
@@ -277,38 +289,90 @@ class IncidentResponseAgent:
         except Exception:
             return None
     
-    def resume_from_checkpoint(
+    async def resume(
         self,
         thread_id: str,
-        approval_result: Optional[Dict[str, Any]] = None
+        approval_payload: Union[ApprovalResumePayload, Dict[str, Any]]
     ) -> GraphState:
         """
-        Resume a paused run from checkpoint.
+        Resume an interrupted run with approval decisions.
+        
+        Uses LangGraph Command(resume=...) to continue execution
+        with the approval decisions for pending actions.
         
         Args:
-            thread_id: ID of the run to resume
-            approval_result: Optional approval decision
+            thread_id: ID of the interrupted run
+            approval_payload: Approval decisions (ApprovalResumePayload or dict)
             
         Returns:
-            Updated GraphState
+            Updated GraphState after pipeline completes
+            
+        Raises:
+            ValueError: If no checkpoint found or run not interrupted
+        """
+        # Convert to dict if needed
+        if isinstance(approval_payload, ApprovalResumePayload):
+            resume_data = approval_payload.model_dump()
+        else:
+            resume_data = approval_payload
+        
+        # Set up config
+        config = {"configurable": {"thread_id": thread_id}}
+        
+        # Resume with Command
+        try:
+            result = await self.app.ainvoke(
+                Command(resume=resume_data),
+                config=config
+            )
+            
+            if isinstance(result, dict):
+                return GraphState.model_validate(result)
+            return result
+        except Exception as e:
+            raise ValueError(f"Failed to resume run {thread_id}: {e}")
+    
+    def resume_sync(
+        self,
+        thread_id: str,
+        approval_payload: Union[ApprovalResumePayload, Dict[str, Any]]
+    ) -> GraphState:
+        """
+        Synchronous version of resume.
+        
+        Args:
+            thread_id: ID of the interrupted run
+            approval_payload: Approval decisions
+            
+        Returns:
+            Updated GraphState after pipeline completes
+        """
+        import asyncio
+        return asyncio.run(self.resume(thread_id, approval_payload))
+    
+    def get_interrupt_state(self, thread_id: str) -> Optional[Dict[str, Any]]:
+        """
+        Get the interrupt state for a paused run.
+        
+        Args:
+            thread_id: ID of the run to check
+            
+        Returns:
+            Interrupt payload if run is paused, None otherwise
         """
         checkpoint = self.get_checkpoint(thread_id)
         if not checkpoint:
-            raise ValueError(f"No checkpoint found for thread {thread_id}")
+            return None
         
-        # Update state with approval result if provided
-        if approval_result:
-            # Apply approval to pending actions
-            pass
-        
-        # Resume execution
-        config = {"configurable": {"thread_id": thread_id}}
-        return self.run_sync([], config)
+        # Extract interrupt payload from checkpoint state
+        state = checkpoint.get("channel_values", {})
+        return state.get("interrupt_payload")
 
 
 def create_agent(
     use_mocks: bool = True,
     dry_run: bool = False,
+    simulate_approval: bool = True,
     **kwargs
 ) -> IncidentResponseAgent:
     """
@@ -317,6 +381,8 @@ def create_agent(
     Args:
         use_mocks: If True, use mock adapters (no real AWS/Databricks)
         dry_run: If True, don't execute actual changes
+        simulate_approval: If True, auto-approve Crown Jewels (for demos/tests).
+                          Set to False for production with real human approval.
         **kwargs: Additional arguments passed to IncidentResponseAgent
         
     Returns:
@@ -329,11 +395,13 @@ def create_agent(
             databricks_adapter=MockDatabricksAdapter(),
             notification_adapter=MockNotificationAdapter(),
             dry_run=dry_run,
+            simulate_approval=simulate_approval,
             **kwargs
         )
     else:
         # For real usage, adapters should be provided
         return IncidentResponseAgent(
             dry_run=dry_run,
+            simulate_approval=simulate_approval,
             **kwargs
         )

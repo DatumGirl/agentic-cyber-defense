@@ -33,7 +33,12 @@ This system provides automated detection, classification, and response to securi
 - **Attack Graph Building**: Map lateral movement paths, vulnerabilities, and blast radius
 - **Device Criticality Tiering**: Categorize assets as Crown Jewels vs Low Priority
 - **Automated Isolation**: Network isolation via Security Groups, NACLs, or SSM
-- **Human-in-the-Loop**: LangGraph interrupt for Crown Jewel approval
+- **Human-in-the-Loop**: Real LangGraph `interrupt()` mechanism for Crown Jewel approval
+  - Graph pauses with structured `InterruptPayload` (incident summary, attack graph, proposed actions)
+  - State persists via checkpointer (MemorySaver locally, DynamoDB/Postgres for AWS)
+  - Resume with `Command(resume=ApprovalResumePayload)` carrying approve/reject/modify decisions
+  - Approver identity recorded in audit log
+  - Timeout/escalation path for unattended approvals
 - **Guardrails**: Policy checks, rate limits, dry-run mode, rollback capability
 - **Security**: Prompt injection defense, PII redaction, audit trail
 

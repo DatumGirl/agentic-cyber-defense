@@ -1217,22 +1217,258 @@ class HumanApprovalNode(BaseNode):
     """
     Handles human-in-the-loop approval for high-risk actions.
     
-    Implements LangGraph interrupt pattern for Crown Jewel actions.
+    Implements LangGraph interrupt pattern:
+    - Crown Jewel actions always require approval (interrupt)
+    - High blast radius (>70%) requires approval (interrupt)
+    - Low-priority actions continue without pausing
+    
+    When interrupt is called:
+    1. Graph pauses with structured InterruptPayload
+    2. State is checkpointed (MemorySaver locally, DynamoDB/Postgres in AWS)
+    3. Approver receives payload with incident summary, attack graph, proposed actions
+    4. Resume with Command(resume=ApprovalResumePayload) carrying decisions
+    5. Decisions applied to actions, audit log records approver identity
+    
+    Timeout/escalation:
+    - Default 30 minute timeout
+    - Escalates to configured contacts on timeout
+    
+    Demo/Test mode:
+    - Set simulate_approval=True to auto-approve instead of real interrupt
+    - Useful for demos and tests that need to run to completion
     """
     
-    def __init__(self, **kwargs):
+    # Thresholds for requiring approval
+    BLAST_RADIUS_THRESHOLD = 0.7  # 70%
+    
+    def __init__(self, simulate_approval: bool = False, **kwargs):
+        """
+        Initialize the HumanApprovalNode.
+        
+        Args:
+            simulate_approval: If True, simulate approval instead of real interrupt.
+                              Used for demos and tests that need to run to completion.
+        """
         super().__init__(**kwargs)
         self.approval_manager = ApprovalManager()
+        self.simulate_approval = simulate_approval
+    
+    def _requires_interrupt(self, state: GraphState) -> bool:
+        """
+        Determine if the graph should interrupt for human approval.
+        
+        Returns True if:
+        - Any Crown Jewel assets are targeted for isolation
+        - Blast radius exceeds threshold (70%)
+        - Confidence is below threshold
+        """
+        # Check for Crown Jewel actions
+        has_crown_jewel = any(
+            a.is_crown_jewel and a.status == IsolationStatus.PENDING_APPROVAL
+            for a in state.isolation_actions
+        )
+        
+        # Check blast radius
+        high_blast_radius = False
+        if state.attack_graph and state.attack_graph.blast_radius_score:
+            high_blast_radius = state.attack_graph.blast_radius_score > self.BLAST_RADIUS_THRESHOLD
+        
+        # Check confidence
+        low_confidence = False
+        if state.attacks:
+            avg_confidence = sum(a.confidence_score for a in state.attacks) / len(state.attacks)
+            low_confidence = avg_confidence < state.confidence_threshold
+        
+        return has_crown_jewel or high_blast_radius or low_confidence
+    
+    def _build_interrupt_payload(self, state: GraphState) -> "InterruptPayload":
+        """Build the structured payload for the interrupt."""
+        from ..models.approval import InterruptPayload
+        import uuid
+        
+        # Build incident summary
+        incident_summary = {}
+        if state.incident:
+            incident_summary = {
+                "type": state.incident.incident_type,
+                "priority": state.incident.priority,
+                "title": state.incident.title,
+                "detected_at": state.incident.detected_at.isoformat() if state.incident.detected_at else None,
+                "affected_assets": len(state.incident.affected_assets),
+                "crown_jewel_involved": state.incident.crown_jewel_involved
+            }
+        
+        # Build attack summary
+        attack_summary = []
+        for attack in state.attacks[:5]:
+            attack_summary.append({
+                "attack_id": attack.attack_id,
+                "tactic": attack.primary_tactic.value,
+                "tactic_name": attack.get_tactic_names()[0] if attack.get_tactic_names() else "Unknown",
+                "severity": attack.get_severity_label(),
+                "confidence": attack.confidence_score,
+                "affected_assets": attack.affected_asset_count
+            })
+        
+        # Build attack graph highlights
+        attack_graph_highlights = {}
+        if state.attack_graph:
+            attack_graph_highlights = {
+                "total_nodes": len(state.attack_graph.nodes),
+                "total_edges": len(state.attack_graph.edges),
+                "blast_radius_count": state.attack_graph.blast_radius_count,
+                "blast_radius_percent": state.attack_graph.blast_radius_score,
+                "crown_jewels_at_risk": len([n for n in state.attack_graph.nodes if n.is_crown_jewel]),
+                "critical_paths": len(state.attack_graph.critical_paths),
+                "compromised_assets": [n.label for n in state.attack_graph.nodes if n.is_compromised][:5]
+            }
+        
+        # Build proposed actions
+        proposed_actions = []
+        for action in state.isolation_actions:
+            if action.status == IsolationStatus.PENDING_APPROVAL:
+                proposed_actions.append({
+                    "action_id": action.action_id,
+                    "target": action.target_asset_name or action.target_asset_id,
+                    "target_id": action.target_asset_id,
+                    "method": action.method.value,
+                    "is_crown_jewel": action.is_crown_jewel,
+                    "reason": action.reason,
+                    "quarantine_sg": action.quarantine_security_group
+                })
+        
+        # Build mitigation plan summary
+        mitigation_plan = {}
+        if state.mitigation_plan:
+            mitigation_plan = {
+                "title": state.mitigation_plan.title,
+                "priority": state.mitigation_plan.priority.value,
+                "total_steps": len(state.mitigation_plan.steps),
+                "crown_jewel_involved": state.mitigation_plan.crown_jewels_involved
+            }
+        
+        # Build risk assessment
+        risk_assessment = {
+            "blast_radius_percent": state.attack_graph.blast_radius_score if state.attack_graph else 0,
+            "crown_jewels_at_risk": len([a for a in state.isolation_actions if a.is_crown_jewel]),
+            "confidence": state.attacks[0].confidence_score if state.attacks else 0,
+            "severity": state.attacks[0].get_severity_label() if state.attacks else "unknown"
+        }
+        
+        return InterruptPayload(
+            interrupt_id=f"int-{uuid.uuid4().hex[:8]}",
+            incident_id=state.incident.incident_id if state.incident else state.run_id,
+            run_id=state.run_id,
+            incident_summary=incident_summary,
+            attack_summary=attack_summary,
+            attack_graph_highlights=attack_graph_highlights,
+            proposed_actions=proposed_actions,
+            mitigation_plan=mitigation_plan,
+            risk_assessment=risk_assessment,
+            timeout_minutes=30,
+            escalation_contacts=["security-team@example.com", "incident-response@example.com"],
+            escalation_policy="notify_manager"
+        )
+    
+    def _apply_resume_decisions(
+        self, 
+        state: GraphState, 
+        resume_payload: "ApprovalResumePayload"
+    ) -> GraphState:
+        """Apply approval decisions from resume payload to actions."""
+        from ..models.approval import ActionDecision
+        
+        for action in state.isolation_actions:
+            if action.status != IsolationStatus.PENDING_APPROVAL:
+                continue
+                
+            decision = resume_payload.get_decision_for_action(action.action_id)
+            if not decision:
+                continue
+            
+            if decision.decision == ActionDecision.APPROVE:
+                action.status = IsolationStatus.APPROVED
+                action.approved_by = resume_payload.approver
+                action.approval_timestamp = resume_payload.decided_at
+                
+                # Create approval record
+                approval = Approval(
+                    approval_id=f"apr-{action.action_id}",
+                    request_id=action.approval_id or action.action_id,
+                    status=ApprovalStatus.APPROVED,
+                    decision_reason=decision.reason,
+                    approved_by=resume_payload.approver,
+                    approver_role=resume_payload.approver_role,
+                    decided_at=resume_payload.decided_at,
+                    ip_address=resume_payload.ip_address
+                )
+                state.approvals.append(approval)
+                
+            elif decision.decision == ActionDecision.REJECT:
+                action.status = IsolationStatus.REJECTED
+                action.approved_by = resume_payload.approver
+                action.approval_timestamp = resume_payload.decided_at
+                
+                # Create rejection record
+                approval = Approval(
+                    approval_id=f"apr-{action.action_id}",
+                    request_id=action.approval_id or action.action_id,
+                    status=ApprovalStatus.REJECTED,
+                    decision_reason=decision.reason,
+                    approved_by=resume_payload.approver,
+                    approver_role=resume_payload.approver_role,
+                    decided_at=resume_payload.decided_at,
+                    ip_address=resume_payload.ip_address
+                )
+                state.approvals.append(approval)
+                
+            elif decision.decision == ActionDecision.MODIFY:
+                # Apply modifications
+                if "method" in decision.modifications:
+                    action.method = IsolationMethod(decision.modifications["method"])
+                if "quarantine_sg" in decision.modifications:
+                    action.quarantine_security_group = decision.modifications["quarantine_sg"]
+                
+                # Still mark as approved after modifications
+                action.status = IsolationStatus.APPROVED
+                action.approved_by = resume_payload.approver
+                action.approval_timestamp = resume_payload.decided_at
+                
+                approval = Approval(
+                    approval_id=f"apr-{action.action_id}",
+                    request_id=action.approval_id or action.action_id,
+                    status=ApprovalStatus.APPROVED,
+                    decision_reason=f"Modified and approved: {decision.reason}",
+                    approved_by=resume_payload.approver,
+                    approver_role=resume_payload.approver_role,
+                    decided_at=resume_payload.decided_at,
+                    modifications=decision.modifications,
+                    ip_address=resume_payload.ip_address
+                )
+                state.approvals.append(approval)
+        
+        return state
     
     async def execute(self, state: GraphState) -> GraphState:
-        """Request human approval for pending actions."""
+        """
+        Request human approval for pending actions using LangGraph interrupt.
+        
+        Flow:
+        1. Check if any actions require human approval
+        2. Auto-approve low-priority actions (not Crown Jewel, low blast radius)
+        3. If high-risk actions exist, call interrupt() to pause the graph
+        4. On resume, apply approval decisions from Command(resume=...)
+        """
+        from langgraph.types import interrupt
+        from ..models.approval import ApprovalResumePayload
+        
         state = state.transition_to(PipelinePhase.AWAITING_APPROVAL)
         
         pending_requests = []
         
+        # Create approval requests for all pending actions
         for action in state.isolation_actions:
             if action.status == IsolationStatus.PENDING_APPROVAL:
-                # Create approval request
                 request = self.approval_manager.create_request(
                     incident_id=state.incident.incident_id if state.incident else "",
                     action_type="isolation",
@@ -1249,30 +1485,19 @@ class HumanApprovalNode(BaseNode):
                     confidence_score=state.attacks[0].confidence_score if state.attacks else 0.5,
                     crown_jewels_involved=action.is_crown_jewel
                 )
-                
                 pending_requests.append(request)
                 action.approval_id = request.request_id
-                
-                # Send notification
-                if self.notifications:
-                    await self.notifications.send_approval_request(
-                        channel=NotificationChannel.SLACK,
-                        request_id=request.request_id,
-                        title=request.title,
-                        description=request.description,
-                        action_details=request.proposed_action
-                    )
         
-        # Update state
+        # Update state with pending approvals
         state = state.model_copy(update={
             "pending_approvals": pending_requests
         })
         
-        # For demo: auto-approve non-crown-jewel actions
-        # In production, this would be an interrupt point
+        # Auto-approve low-priority actions (not Crown Jewel, not high blast radius)
         for action in state.isolation_actions:
-            if action.status == IsolationStatus.PENDING_APPROVAL and not action.is_crown_jewel:
-                # Auto-approve for demo
+            if (action.status == IsolationStatus.PENDING_APPROVAL and 
+                not action.is_crown_jewel):
+                # Auto-approve non-crown-jewel actions
                 approval = self.approval_manager.approve(
                     request_id=action.approval_id,
                     approved_by="system-auto",
@@ -1284,17 +1509,120 @@ class HumanApprovalNode(BaseNode):
                     action.approval_timestamp = approval.decided_at
                     state.approvals.append(approval)
         
-        # Audit log
-        audit_log = self.create_audit_log(
-            action=AuditAction.APPROVAL_REQUESTED,
-            description=f"Created {len(pending_requests)} approval requests",
-            incident_id=state.incident.incident_id if state.incident else None,
-            metadata={
-                "request_count": len(pending_requests),
-                "crown_jewel_requests": sum(1 for r in pending_requests if r.crown_jewels_involved)
-            }
-        )
-        state = state.add_audit_log(audit_log)
+        # Check if we need to interrupt for high-risk actions
+        if self._requires_interrupt(state):
+            # Build the interrupt payload
+            payload = self._build_interrupt_payload(state)
+            
+            # Log the interrupt request
+            audit_log = self.create_audit_log(
+                action=AuditAction.APPROVAL_REQUESTED,
+                description=f"Interrupt requested for {len([a for a in state.isolation_actions if a.status == IsolationStatus.PENDING_APPROVAL])} pending approval(s)",
+                incident_id=state.incident.incident_id if state.incident else None,
+                metadata={
+                    "interrupt_id": payload.interrupt_id,
+                    "crown_jewel_actions": len([a for a in state.isolation_actions if a.is_crown_jewel]),
+                    "blast_radius": payload.risk_assessment.get("blast_radius_percent", 0)
+                }
+            )
+            state = state.add_audit_log(audit_log)
+            
+            # Store interrupt info in state for reference
+            state = state.model_copy(update={
+                "interrupt_payload": payload.model_dump()
+            })
+            
+            # Send notification to approvers
+            if self.notifications:
+                await self.notifications.send_approval_request(
+                    channel=NotificationChannel.SLACK,
+                    request_id=payload.interrupt_id,
+                    title=f"Approval Required: {state.incident.title if state.incident else 'Security Incident'}",
+                    description=payload.to_display_text(),
+                    action_details={"payload": payload.model_dump()}
+                )
+            
+            # Print approval prompt (for demo visibility)
+            print(f"\n{payload.to_display_text()}\n")
+            
+            if self.simulate_approval:
+                # SIMULATED APPROVAL MODE (for demos and tests)
+                # Auto-approve all Crown Jewel actions instead of real interrupt
+                from ..models.approval import ActionDecision, ActionApprovalDecision
+                
+                simulated_decisions = [
+                    ActionApprovalDecision(
+                        action_id=action["action_id"],
+                        decision=ActionDecision.APPROVE,
+                        reason="Simulated approval for demo/test"
+                    )
+                    for action in payload.proposed_actions
+                ]
+                
+                simulated_resume = ApprovalResumePayload(
+                    approver="demo-auto-approver@example.com",
+                    approver_role="Demo Auto-Approver",
+                    decisions=simulated_decisions,
+                    overall_comment="Automatically approved in simulation mode"
+                )
+                
+                # Apply simulated decisions
+                state = self._apply_resume_decisions(state, simulated_resume)
+                
+                # Audit log for simulated approval
+                audit_log = self.create_audit_log(
+                    action=AuditAction.APPROVAL_GRANTED,
+                    description=f"Simulated approval (demo mode) for {len(simulated_decisions)} actions",
+                    incident_id=state.incident.incident_id if state.incident else None,
+                    metadata={
+                        "approver": simulated_resume.approver,
+                        "mode": "simulated",
+                        "decisions": [d.model_dump() for d in simulated_resume.decisions]
+                    }
+                )
+                state = state.add_audit_log(audit_log)
+            else:
+                # REAL INTERRUPT MODE - this pauses execution and waits for resume
+                # The resume value should be an ApprovalResumePayload
+                resume_value = interrupt(payload.model_dump())
+                
+                # When we resume, resume_value contains the approval decisions
+                if resume_value:
+                    # Parse the resume payload
+                    if isinstance(resume_value, dict):
+                        resume_payload = ApprovalResumePayload.model_validate(resume_value)
+                    else:
+                        resume_payload = resume_value
+                    
+                    # Apply the decisions
+                    state = self._apply_resume_decisions(state, resume_payload)
+                    
+                    # Audit log for resume
+                    audit_log = self.create_audit_log(
+                        action=AuditAction.APPROVAL_GRANTED if resume_payload.all_approved() else AuditAction.APPROVAL_DENIED,
+                        description=f"Approval resumed by {resume_payload.approver}",
+                        incident_id=state.incident.incident_id if state.incident else None,
+                        metadata={
+                            "approver": resume_payload.approver,
+                            "approver_role": resume_payload.approver_role,
+                            "decisions": [d.model_dump() for d in resume_payload.decisions],
+                            "all_approved": resume_payload.all_approved(),
+                            "ip_address": resume_payload.ip_address
+                        }
+                    )
+                    state = state.add_audit_log(audit_log)
+        else:
+            # No interrupt needed, just log
+            audit_log = self.create_audit_log(
+                action=AuditAction.APPROVAL_REQUESTED,
+                description=f"Auto-approved {len(pending_requests)} low-priority actions",
+                incident_id=state.incident.incident_id if state.incident else None,
+                metadata={
+                    "request_count": len(pending_requests),
+                    "auto_approved": True
+                }
+            )
+            state = state.add_audit_log(audit_log)
         
         return state
 

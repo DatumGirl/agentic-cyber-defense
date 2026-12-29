@@ -387,34 +387,95 @@ flowchart TD
 - Structured output validation
 - No direct log-to-prompt injection
 
-### 5. Human-in-the-Loop
+### 5. Human-in-the-Loop (LangGraph Interrupt)
 
-**Purpose**: Maintain human oversight for critical decisions.
+**Purpose**: Maintain human oversight for critical decisions using LangGraph's native interrupt mechanism.
+
+**Implementation**: Uses `langgraph.types.interrupt()` and `Command(resume=...)` for true graph pause/resume.
 
 ```mermaid
 sequenceDiagram
     participant Agent as LangGraph Agent
     participant CP as Checkpoint Store
-    participant Notify as Notification
+    participant Notify as Slack/PagerDuty
     participant Human as Security Analyst
     
     Agent->>Agent: Detect Crown Jewel Action
-    Agent->>CP: Save State (interrupt)
+    Agent->>Agent: Build InterruptPayload
+    
+    Note right of Agent: Payload includes:<br/>- Incident summary<br/>- Attack graph highlights<br/>- Proposed actions<br/>- Risk assessment
+    
+    Agent->>CP: Checkpoint State
     Agent->>Notify: Send Approval Request
+    Agent->>Agent: interrupt(payload)
     
-    Note over Agent: Pipeline Paused
+    Note over Agent: Pipeline Paused<br/>Waiting for Command(resume=...)
     
-    Human->>Notify: Review & Approve
-    Notify->>Agent: Resume Signal
-    Agent->>CP: Load State
+    Human->>Notify: Review Payload
+    Human->>Human: Make Decision
+    
+    alt Approve
+        Human->>Agent: Command(resume=ApprovalResumePayload)
+        Note right of Human: Contains:<br/>- approver identity<br/>- decisions per action<br/>- optional modifications
+    else Reject
+        Human->>Agent: Command(resume=RejectPayload)
+    else Timeout
+        Note over Agent: Escalation triggered
+    end
+    
+    Agent->>CP: Resume from Checkpoint
+    Agent->>Agent: Apply Decisions
     Agent->>Agent: Continue Pipeline
 ```
 
+**InterruptPayload Structure**:
+```python
+InterruptPayload(
+    incident_id="INC-2024-001",
+    incident_summary={...},      # Type, priority, timeline
+    attack_summary=[...],        # MITRE ATT&CK mapping
+    attack_graph_highlights={    # Blast radius, compromised assets
+        "blast_radius_percent": 0.75,
+        "crown_jewels_at_risk": 2
+    },
+    proposed_actions=[           # Actions needing approval
+        {"action_id": "iso-001", "target": "db-prod", "is_crown_jewel": True}
+    ],
+    risk_assessment={...},
+    timeout_minutes=30,
+    escalation_contacts=["security-team@example.com"]
+)
+```
+
+**ApprovalResumePayload Structure**:
+```python
+ApprovalResumePayload(
+    approver="analyst@example.com",
+    approver_role="Senior Security Analyst",
+    decisions=[
+        ActionApprovalDecision(
+            action_id="iso-001",
+            decision="approve",  # or "reject", "modify"
+            reason="Confirmed threat"
+        )
+    ],
+    ip_address="10.0.0.100"  # For audit
+)
+```
+
 **Approval Triggers**:
-- Crown Jewel assets involved
-- Blast radius > 70%
-- Confidence < 70%
-- Policy violations detected
+- Crown Jewel assets involved → **always interrupt**
+- Blast radius > 70% → **interrupt**
+- Confidence < 70% → **interrupt**
+- Policy violations detected → **interrupt**
+- Low-priority actions → **auto-approve, no interrupt**
+
+**Checkpointer Options**:
+| Environment | Checkpointer | Package |
+|-------------|--------------|---------|
+| Local/Dev | MemorySaver | langgraph |
+| AWS Prod | DynamoDB | langgraph-checkpoint-dynamodb |
+| AWS Prod (alt) | PostgreSQL | langgraph-checkpoint-postgres |
 
 ### 6. Data Layer (Databricks)
 

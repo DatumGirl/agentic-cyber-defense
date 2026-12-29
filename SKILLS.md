@@ -347,6 +347,91 @@ This document describes each agent skill/capability in the Agentic AI Cybersecur
 
 ---
 
+## Skill: Human-in-the-Loop Approval
+
+**Name**: human-approval
+
+**Description**: Implements LangGraph interrupt mechanism for human oversight of high-risk actions. The graph pauses with a structured payload, persists state via checkpointer, and resumes with Command(resume=...) carrying approval decisions.
+
+**When to Use**:
+- When Crown Jewel assets are targeted for isolation
+- When blast radius exceeds 70% of assets
+- When classification confidence is below threshold
+- When policy mandates human review
+
+**Steps**:
+1. **Check if interrupt required**:
+   - Crown Jewel targeted → INTERRUPT
+   - Blast radius > 70% → INTERRUPT
+   - Confidence < threshold → INTERRUPT
+   - Otherwise → auto-approve low-priority
+2. **Build InterruptPayload** with:
+   - Incident summary (type, priority, timeline)
+   - Attack summary with MITRE ATT&CK mapping
+   - Attack graph highlights (blast radius, crown jewels at risk)
+   - Proposed isolation actions
+   - Mitigation plan summary
+   - Risk assessment
+   - Timeout/escalation config
+3. **Checkpoint state** via LangGraph checkpointer
+4. **Call `interrupt(payload)`** to pause graph
+5. **Wait for resume** with approval decisions
+6. **On resume**:
+   - Parse `ApprovalResumePayload` from `Command(resume=...)`
+   - Apply decisions (APPROVE/REJECT/MODIFY) to actions
+   - Record approver identity in audit log
+7. **Continue pipeline** with approved actions
+
+**Inputs**:
+- `isolation_actions: List[IsolationAction]` - Actions pending approval
+- `attack_graph: AttackGraph` - For blast radius calculation
+- `incident: Incident` - Context for approver
+
+**Outputs**:
+- `InterruptPayload` - Structured data for approver
+- Updated `IsolationAction` statuses (APPROVED/REJECTED)
+- `Approval` records with approver identity
+- Audit logs for the approval decision
+
+**Tools/APIs Used**:
+| Tool | Purpose | Required |
+|------|---------|----------|
+| LangGraph interrupt() | Pause graph execution | Yes |
+| LangGraph Command(resume=) | Resume with decisions | Yes |
+| MemorySaver | Local checkpointing | Yes (dev) |
+| DynamoDB Checkpointer | AWS checkpointing | Optional (prod) |
+| Postgres Checkpointer | Alt AWS checkpointing | Optional (prod) |
+| Slack API | Send approval requests | Optional |
+
+**Checkpointer Options**:
+| Checkpointer | Latency | Environment | Package |
+|--------------|---------|-------------|---------|
+| MemorySaver | <1ms | Local/Dev | langgraph |
+| DynamoDB | <10ms | AWS Prod | langgraph-checkpoint-dynamodb |
+| PostgreSQL | <50ms | AWS Prod | langgraph-checkpoint-postgres |
+
+**Guardrails**:
+- Crown Jewel approval cannot be bypassed
+- Approval timeout (default 30 min) triggers escalation
+- Rejections logged with reason
+- Modifications tracked in audit
+
+**Approval Requirements**: This skill IS the approval mechanism
+
+**Cost/Latency Notes**:
+- Interrupt/checkpoint: ~1-10ms (depends on checkpointer)
+- Approval wait: 0-30 minutes (human response time)
+- Escalation on timeout: automatic notification
+- Resume latency: ~10-100ms
+
+**Demo/Test Mode**:
+Set `simulate_approval=True` to auto-approve Crown Jewels without real interrupt:
+```python
+agent = create_agent(use_mocks=True, simulate_approval=True)
+```
+
+---
+
 ## Skill: Audit
 
 **Name**: audit

@@ -84,6 +84,7 @@ class GraphState(BaseModel):
     # Approval workflow
     pending_approvals: List[ApprovalRequest] = Field(default_factory=list, description="Pending approval requests")
     approvals: List[Approval] = Field(default_factory=list, description="Approval decisions")
+    interrupt_payload: Optional[Dict[str, Any]] = Field(None, description="Stored interrupt payload for resume")
     
     # Notifications
     notifications_sent: List[Dict[str, Any]] = Field(default_factory=list, description="Sent notifications")

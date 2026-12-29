@@ -12,7 +12,11 @@ from .vulnerability import Vulnerability, CVSSScore
 from .attack_graph import AttackGraph, AttackGraphNode, AttackGraphEdge, NodeType, EdgeType
 from .isolation import IsolationAction, IsolationMethod, IsolationStatus
 from .mitigation import MitigationPlan, MitigationStep, MitigationPriority
-from .approval import Approval, ApprovalStatus, ApprovalRequest
+from .approval import (
+    Approval, ApprovalStatus, ApprovalRequest,
+    ActionDecision, ActionApprovalDecision,
+    InterruptPayload, ApprovalResumePayload
+)
 from .audit import AuditLog, AuditAction
 from .graph_state import GraphState, AnnotatedGraphState, PipelinePhase
 
@@ -35,6 +39,8 @@ __all__ = [
     "MitigationPlan", "MitigationStep", "MitigationPriority",
     # Approval
     "Approval", "ApprovalStatus", "ApprovalRequest",
+    "ActionDecision", "ActionApprovalDecision",
+    "InterruptPayload", "ApprovalResumePayload",
     # Audit
     "AuditLog", "AuditAction",
     # Graph State

@@ -58,6 +58,7 @@ class AttackGraphNode(BaseModel):
     # Risk metrics
     criticality: float = Field(default=0.5, ge=0.0, le=1.0, description="Node criticality")
     reachability: float = Field(default=0.0, ge=0.0, le=1.0, description="Reachability from attacker")
+    is_crown_jewel: bool = Field(default=False, description="Whether node is a Crown Jewel asset")
     
     # Metadata
     properties: Dict[str, Any] = Field(default_factory=dict, description="Additional properties")
