@@ -354,14 +354,19 @@ flowchart TD
     end
 ```
 
-**Cost Estimates** (per 1000 incidents):
-| Tier | Model | Usage % | Cost |
-|------|-------|---------|------|
+**Cost Estimates** (per 1000 incidents, based on assumed token usage):
+
+> **Note**: These are rough estimates. Verify current pricing at
+> https://aws.amazon.com/bedrock/pricing/. Model IDs may change;
+> verify at https://docs.aws.amazon.com/bedrock/latest/userguide/models-supported.html
+
+| Tier | Model | Usage % | Estimated Cost |
+|------|-------|---------|----------------|
 | Rules | N/A | 40% | $0 |
-| Small | Claude Instant | 35% | $0.84 |
-| Medium | Claude 3 Haiku | 20% | $2.50 |
-| Large | Claude 3 Sonnet | 5% | $7.50 |
-| **Total** | | | **~$10.84** |
+| Small | Claude Haiku 5.5 | 35% | ~$1.00 |
+| Medium | Claude Sonnet 5.5 | 20% | ~$5.00 |
+| Large | Claude Opus 5.5 | 5% | ~$10.00 |
+| **Total** | | | **~$16 (estimate)** |
 
 ### 4. Guardrails
 

@@ -32,7 +32,7 @@ test-cov:
 
 # Run the demo
 demo:
-	PYTHONPATH=src python -m agentic_cyber_defense.demo
+	PYTHONPATH=src python3 -m agentic_cyber_defense.demo
 
 # Run linters
 lint:
@@ -59,7 +59,7 @@ clean:
 
 # Build package
 build:
-	python -m build
+	python3 -m build
 
 # Type checking only
 typecheck:
