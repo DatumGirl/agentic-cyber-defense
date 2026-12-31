@@ -188,8 +188,10 @@ This document describes each agent skill/capability in the Agentic AI Cybersecur
 2. Check guardrails (allow-list, rate limits, policies)
 3. For Crown Jewels: request human approval and checkpoint state
 4. Wait for approval (or auto-approve non-Crown Jewels in demo)
-5. Execute isolation:
-   - **Security Group**: Replace with quarantine SG
+5. Execute isolation (asset-type specific):
+   - **EC2 Instance**: Replace security group with quarantine SG
+   - **Secrets Manager**: Apply restrictive resource policy, disable rotation
+   - **IAM Role**: Attach deny-all inline policy
    - **NACL**: Add deny rules for asset
    - **SSM**: Configure host firewall via SSM command
 6. Verify isolation success

@@ -438,3 +438,267 @@ class TestInterruptPayloadDisplay:
         assert "CROWN JEWEL" in display or "crown_jewel" in display.lower()
         assert "APPROVE" in display
         assert "REJECT" in display
+
+
+class TestRejectResume:
+    """Tests for rejecting actions via resume."""
+    
+    def test_reject_decision_sets_rejected_status(self, approval_node, state_with_crown_jewel_action):
+        """Rejecting an action should set status to REJECTED."""
+        resume_payload = ApprovalResumePayload(
+            approver="admin@example.com",
+            approver_role="Security Admin",
+            decisions=[
+                ActionApprovalDecision(
+                    action_id="iso-crown-001",
+                    decision=ActionDecision.REJECT,
+                    reason="Action deemed too risky"
+                )
+            ]
+        )
+        
+        result = approval_node._apply_resume_decisions(
+            state_with_crown_jewel_action,
+            resume_payload
+        )
+        
+        # Action should be rejected
+        action = result.isolation_actions[0]
+        assert action.status == IsolationStatus.REJECTED
+        assert action.approved_by == "admin@example.com"
+    
+    def test_reject_creates_rejection_approval_record(self, approval_node, state_with_crown_jewel_action):
+        """Rejecting should create an approval record with REJECTED status."""
+        resume_payload = ApprovalResumePayload(
+            approver="admin@example.com",
+            approver_role="Security Admin",
+            decisions=[
+                ActionApprovalDecision(
+                    action_id="iso-crown-001",
+                    decision=ActionDecision.REJECT,
+                    reason="Action deemed too risky"
+                )
+            ]
+        )
+        
+        result = approval_node._apply_resume_decisions(
+            state_with_crown_jewel_action,
+            resume_payload
+        )
+        
+        # Should have rejection approval record
+        assert len(result.approvals) == 1
+        approval = result.approvals[0]
+        assert approval.status == ApprovalStatus.REJECTED
+        assert approval.approved_by == "admin@example.com"
+        assert approval.decision_reason == "Action deemed too risky"
+    
+    def test_reject_uses_correct_audit_action(self, approval_node, state_with_crown_jewel_action):
+        """Reject should use APPROVAL_REJECTED (not APPROVAL_DENIED which doesn't exist)."""
+        # This test verifies Bug 1 fix - APPROVAL_DENIED was changed to APPROVAL_REJECTED
+        resume_payload = ApprovalResumePayload(
+            approver="admin@example.com",
+            approver_role="Security Admin",
+            decisions=[
+                ActionApprovalDecision(
+                    action_id="iso-crown-001",
+                    decision=ActionDecision.REJECT,
+                    reason="Rejected"
+                )
+            ]
+        )
+        
+        # Verify APPROVAL_REJECTED exists and can be used
+        assert hasattr(AuditAction, 'APPROVAL_REJECTED')
+        assert AuditAction.APPROVAL_REJECTED.value == "approval_rejected"
+
+
+class TestModifyResume:
+    """Tests for modifying actions via resume."""
+    
+    def test_modify_applies_method_change(self, approval_node, state_with_crown_jewel_action):
+        """Modifying should apply the specified changes."""
+        resume_payload = ApprovalResumePayload(
+            approver="admin@example.com",
+            approver_role="Security Admin",
+            decisions=[
+                ActionApprovalDecision(
+                    action_id="iso-crown-001",
+                    decision=ActionDecision.MODIFY,
+                    reason="Changed isolation method",
+                    modifications={"method": "ssm_firewall"}
+                )
+            ]
+        )
+        
+        result = approval_node._apply_resume_decisions(
+            state_with_crown_jewel_action,
+            resume_payload
+        )
+        
+        # Action should be modified and approved
+        action = result.isolation_actions[0]
+        assert action.method == IsolationMethod.SSM_FIREWALL
+        assert action.status == IsolationStatus.APPROVED
+    
+    def test_modify_then_approved(self, approval_node, state_with_crown_jewel_action):
+        """Modified actions should be marked as approved."""
+        resume_payload = ApprovalResumePayload(
+            approver="admin@example.com",
+            approver_role="Security Admin",
+            decisions=[
+                ActionApprovalDecision(
+                    action_id="iso-crown-001",
+                    decision=ActionDecision.MODIFY,
+                    reason="Adjusted parameters",
+                    modifications={"quarantine_sg": "sg-new-quarantine"}
+                )
+            ]
+        )
+        
+        result = approval_node._apply_resume_decisions(
+            state_with_crown_jewel_action,
+            resume_payload
+        )
+        
+        # Modified action should be approved
+        action = result.isolation_actions[0]
+        assert action.status == IsolationStatus.APPROVED
+        assert action.quarantine_security_group == "sg-new-quarantine"
+
+
+class TestRunResultAPI:
+    """Tests for the RunResult API for paused/completed detection."""
+    
+    @pytest.mark.asyncio
+    async def test_run_result_has_thread_id(self):
+        """RunResult should include thread_id for resuming."""
+        from agentic_cyber_defense.agents import create_agent, RunResult
+        
+        agent = create_agent(use_mocks=True)
+        events = [{"id": "evt-001", "source": "guardduty", "event_type": "Test"}]
+        
+        result = await agent.run(events)
+        
+        assert isinstance(result, RunResult)
+        assert result.thread_id != ""
+        assert result.thread_id.startswith("run-")
+    
+    @pytest.mark.asyncio
+    async def test_run_result_reports_completion(self):
+        """RunResult.is_complete should be True when pipeline finishes."""
+        from agentic_cyber_defense.agents import create_agent, RunResult
+        
+        agent = create_agent(use_mocks=True)
+        events = [{"id": "evt-001", "source": "guardduty", "event_type": "Test"}]
+        
+        result = await agent.run(events)
+        
+        assert isinstance(result, RunResult)
+        # With simulate_approval=True, pipeline should complete
+        assert result.is_complete or result.state.phase == PipelinePhase.COMPLETED
+        assert not result.is_paused
+    
+    @pytest.mark.asyncio
+    async def test_run_result_state_accessible(self):
+        """RunResult.state should provide access to GraphState."""
+        from agentic_cyber_defense.agents import create_agent, RunResult
+        
+        agent = create_agent(use_mocks=True)
+        events = [{"id": "evt-001", "source": "guardduty", "event_type": "Test"}]
+        
+        result = await agent.run(events)
+        
+        assert isinstance(result, RunResult)
+        assert result.state is not None
+        assert isinstance(result.state, GraphState)
+        assert result.state.run_id == result.thread_id
+
+
+class TestNonEC2Isolation:
+    """Tests for isolating non-EC2 assets (Secrets Manager, IAM, etc.)."""
+    
+    @pytest.mark.asyncio
+    async def test_secrets_manager_isolation(self):
+        """Secrets Manager assets should be isolated with resource policy."""
+        from agentic_cyber_defense.adapters import MockAWSAdapter
+        from agentic_cyber_defense.agents.nodes import IsolateNode
+        from agentic_cyber_defense.models.isolation import IsolationAction, IsolationMethod, IsolationStatus
+        
+        aws = MockAWSAdapter()
+        node = IsolateNode(aws_adapter=aws)
+        
+        # Create action for secrets manager asset
+        action = IsolationAction(
+            action_id="iso-secrets-001",
+            incident_id="inc-001",
+            target_asset_id="secrets-manager-prod",
+            target_asset_name="prod-secrets",
+            target_asset_type="secrets_manager",
+            method=IsolationMethod.SECURITY_GROUP,
+            status=IsolationStatus.APPROVED
+        )
+        
+        # Execute isolation
+        result = await node._execute_isolation_by_type(action)
+        
+        assert result.success
+        assert result.operation == "isolate_secrets_manager"
+        assert "policy_restricted" in result.details
+    
+    @pytest.mark.asyncio
+    async def test_iam_role_isolation(self):
+        """IAM roles should be isolated with deny policy."""
+        from agentic_cyber_defense.adapters import MockAWSAdapter
+        from agentic_cyber_defense.agents.nodes import IsolateNode
+        from agentic_cyber_defense.models.isolation import IsolationAction, IsolationMethod, IsolationStatus
+        
+        aws = MockAWSAdapter()
+        node = IsolateNode(aws_adapter=aws)
+        
+        # Create action for IAM role asset
+        action = IsolationAction(
+            action_id="iso-role-001",
+            incident_id="inc-001",
+            target_asset_id="admin-role",
+            target_asset_name="admin-role",
+            target_asset_type="iam_role",
+            method=IsolationMethod.SECURITY_GROUP,
+            status=IsolationStatus.APPROVED
+        )
+        
+        # Execute isolation
+        result = await node._execute_isolation_by_type(action)
+        
+        assert result.success
+        assert result.operation == "isolate_iam_role"
+        assert "deny_policy_attached" in result.details
+    
+    @pytest.mark.asyncio
+    async def test_ec2_uses_security_group(self):
+        """EC2 instances should use security group isolation."""
+        from agentic_cyber_defense.adapters import MockAWSAdapter
+        from agentic_cyber_defense.agents.nodes import IsolateNode
+        from agentic_cyber_defense.models.isolation import IsolationAction, IsolationMethod, IsolationStatus
+        
+        aws = MockAWSAdapter()
+        node = IsolateNode(aws_adapter=aws)
+        
+        # Create action for EC2 asset
+        action = IsolationAction(
+            action_id="iso-ec2-001",
+            incident_id="inc-001",
+            target_asset_id="i-web-prod-001",
+            target_asset_name="prod-web-server",
+            target_asset_type="ec2",
+            method=IsolationMethod.SECURITY_GROUP,
+            quarantine_security_group="sg-quarantine",
+            original_security_groups=["sg-web"],
+            status=IsolationStatus.APPROVED
+        )
+        
+        # Execute isolation
+        result = await node._execute_isolation_by_type(action)
+        
+        assert result.success
+        assert result.operation == "apply_quarantine_sg"

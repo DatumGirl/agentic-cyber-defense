@@ -87,6 +87,81 @@ flowchart LR
     NOT --> SLACK
 ```
 
+## Human-in-the-Loop Sequence Diagram
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant Agent as IncidentResponseAgent
+    participant Graph as LangGraph
+    participant Checkpointer
+    participant Approval as HumanApprovalNode
+
+    User->>Agent: run(events)
+    Agent->>Graph: compile with checkpointer
+    Graph->>Checkpointer: save state at each node
+    
+    Note over Graph: Pipeline executes:<br/>Ingest → Detect → Graph → Plan → Guardrail
+    
+    Graph->>Approval: execute(state)
+    Approval->>Approval: check requires_approval
+    
+    alt Crown Jewel or High Blast Radius
+        Approval->>Graph: interrupt(InterruptPayload)
+        Graph->>Checkpointer: save paused state
+        Graph->>Agent: return paused RunResult
+        Agent->>User: RunResult(is_paused=True, thread_id, payload)
+        
+        User->>User: Review payload, make decisions
+        User->>Agent: resume(thread_id, ApprovalResumePayload)
+        Agent->>Graph: Command(resume=payload)
+        Graph->>Checkpointer: load state
+        Graph->>Approval: apply decisions
+    else Auto-approved or No Approval Required
+        Approval->>Graph: continue
+    end
+    
+    Note over Graph: Pipeline continues:<br/>Isolate → Notify → Audit
+    
+    Graph->>Agent: return completed RunResult
+    Agent->>User: RunResult(is_complete=True, state)
+```
+
+## Execution Flowchart
+
+```mermaid
+flowchart TD
+    START([Security Events]) --> INGEST[Ingest Node]
+    INGEST --> DETECT[Detect/Classify]
+    DETECT --> GRAPH[Build Attack Graph]
+    GRAPH --> PRIORITIZE[Prioritize Assets]
+    PRIORITIZE --> PLAN[Plan Mitigation]
+    PLAN --> GUARDRAIL{Guardrail Check}
+    
+    GUARDRAIL -->|Pass| APPROVAL{Approval Required?}
+    GUARDRAIL -->|Fail| BLOCK[Block Action]
+    BLOCK --> NOTIFY
+    
+    APPROVAL -->|Crown Jewel/High Risk| INTERRUPT([⏸️ Interrupt])
+    INTERRUPT --> WAIT{Await Decision}
+    WAIT -->|Approve| RESUME([▶️ Resume])
+    WAIT -->|Reject| SKIP[Skip Isolation]
+    WAIT -->|Modify| MODIFY[Apply Modifications]
+    MODIFY --> RESUME
+    
+    APPROVAL -->|Auto-approve| ISOLATE
+    RESUME --> ISOLATE[Execute Isolation]
+    SKIP --> NOTIFY
+    
+    ISOLATE --> NOTIFY[Send Notifications]
+    NOTIFY --> AUDIT[Write Audit Trail]
+    AUDIT --> DONE([✅ Complete])
+    
+    style INTERRUPT fill:#ffd43b,stroke:#fab005
+    style RESUME fill:#69db7c,stroke:#2f9e44
+    style BLOCK fill:#ff6b6b,stroke:#c92a2a
+```
+
 ## Quick Start
 
 ### Prerequisites
@@ -118,7 +193,18 @@ make demo
 
 # Or directly
 PYTHONPATH=src python3 -m agentic_cyber_defense.demo
+
+# Interactive mode - prompts for approval decisions
+PYTHONPATH=src python3 -m agentic_cyber_defense.demo --interactive
+
+# Programmatic pause/resume demo (shows API usage)
+PYTHONPATH=src python3 -m agentic_cyber_defense.demo --programmatic
 ```
+
+**Demo Modes:**
+- **Standard** (default): Auto-approves Crown Jewel actions to show full pipeline
+- **Interactive** (`--interactive`): True human-in-the-loop - prompts for each decision
+- **Programmatic** (`--programmatic`): Shows pause/resume API for integration
 
 ### Run Tests
 
@@ -191,12 +277,56 @@ export CONFIDENCE_THRESHOLD=0.7
 # Notifications
 export SLACK_WEBHOOK_URL=https://hooks.slack.com/...
 export PAGERDUTY_API_KEY=your-key
+
+# Checkpointer Configuration
+export CHECKPOINTER_TYPE=memory  # memory | postgres | dynamodb
+export POSTGRES_CONNECTION_STRING=postgresql://user:pass@host:5432/db
+export DYNAMODB_TABLE_NAME=incident-response-checkpoints
+```
+
+### Configurable Checkpointers
+
+The system supports multiple checkpointer backends for state persistence:
+
+| Type | Package | Use Case |
+|------|---------|----------|
+| `memory` | Built-in | Local development, testing (default) |
+| `postgres` | `langgraph-checkpoint-postgres` | Production with PostgreSQL |
+| `dynamodb` | `langgraph-checkpoint-dynamodb` | AWS production deployment |
+
+```python
+from agentic_cyber_defense.agents import IncidentResponseAgent
+
+# Memory (default)
+agent = IncidentResponseAgent()
+
+# PostgreSQL
+agent = IncidentResponseAgent(
+    checkpointer_type="postgres",
+    checkpointer_config={"connection_string": "postgresql://..."}
+)
+
+# DynamoDB
+agent = IncidentResponseAgent(
+    checkpointer_type="dynamodb",
+    checkpointer_config={"table_name": "my-checkpoints", "region": "us-east-1"}
+)
+
+# Check available checkpointers
+from agentic_cyber_defense.agents import get_available_checkpointers
+print(get_available_checkpointers())  # {'memory': True, 'postgres': False, ...}
+```
+
+**Install optional dependencies:**
+```bash
+pip install langgraph-checkpoint-postgres  # For PostgreSQL
+pip install langgraph-checkpoint-dynamodb  # For DynamoDB
 ```
 
 ### Using Real AWS/Databricks
 
 ```python
-from agentic_cyber_defense.agents import IncidentResponseAgent
+from agentic_cyber_defense.agents import IncidentResponseAgent, RunResult
 from agentic_cyber_defense.llm import BedrockProvider
 from agentic_cyber_defense.adapters import AWSAdapter, DatabricksAdapter
 
@@ -209,7 +339,38 @@ agent = IncidentResponseAgent(
 )
 
 # Process security events
+result: RunResult = await agent.run(events)
+```
+
+### RunResult API
+
+The `run()` method returns a `RunResult` object that clearly indicates pipeline status:
+
+```python
 result = await agent.run(events)
+
+# Check if the pipeline completed or paused
+if result.is_paused:
+    # Pipeline paused for human approval
+    print(f"Thread ID: {result.thread_id}")
+    print(f"Needs approval: {result.needs_approval()}")
+    
+    # Get the interrupt payload for display
+    if result.interrupt_payload:
+        print(result.interrupt_payload.to_display_text())
+    
+    # Build approval decisions and resume
+    from agentic_cyber_defense.models import ApprovalResumePayload
+    resume_payload = ApprovalResumePayload(...)
+    result = await agent.resume(result.thread_id, resume_payload)
+
+elif result.is_complete:
+    # Pipeline completed successfully
+    print(f"Phase: {result.state.phase}")
+    print(f"Actions executed: {len(result.state.isolation_actions)}")
+
+# Access the full state
+state = result.state
 ```
 
 ## Guardrails

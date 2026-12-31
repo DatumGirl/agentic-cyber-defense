@@ -258,7 +258,10 @@ async def run_demo():
     print_subheader("Running Incident Response Pipeline")
     print("Processing...\n")
     
-    state = await agent.run(events)
+    result = await agent.run(events)
+    
+    # run() returns RunResult - extract the state
+    state = result.state
     
     # Print results
     print_state_summary(state)
@@ -279,7 +282,7 @@ async def run_demo():
             print(f"    Time: {approval.decided_at.isoformat()}")
     
     # Print final status
-    if state.phase.value == "completed":
+    if result.is_complete or state.phase.value == "completed":
         print("\n✓ Demo completed successfully!")
     else:
         print(f"\n✗ Demo ended with status: {state.phase.value}")
@@ -376,9 +379,224 @@ async def run_demo_with_interrupt():
     return state
 
 
+async def run_interactive_demo():
+    """
+    Run an interactive demo showing true pause/resume workflow.
+    
+    This version demonstrates:
+    1. Pipeline runs until approval required (simulate_approval=False)
+    2. User is prompted for approval decisions
+    3. Graph resumes with user's decisions
+    4. Pipeline completes with user-approved isolations
+    
+    Use --interactive flag to enable this mode.
+    """
+    print_header("INTERACTIVE APPROVAL DEMO")
+    print("\nThis demo runs with simulate_approval=False to show")
+    print("the true human-in-the-loop workflow.")
+    print("\n⚠️  NOTE: You will be prompted for approval decisions!")
+    
+    # Load sample events
+    print_subheader("Loading Sample Attack Data")
+    events = load_sample_events()
+    print(f"Loaded {len(events)} security events")
+    
+    # Create agent WITHOUT auto-approval
+    print_subheader("Initializing Agent (No Auto-Approval)")
+    agent = IncidentResponseAgent(simulate_approval=False)
+    print("Agent initialized with mock adapters")
+    print(f"simulate_approval=False (true human-in-the-loop)")
+    
+    # First run - will pause at approval node
+    print_subheader("Phase 1: Running Pipeline Until Approval Required")
+    print("Processing...\n")
+    
+    result = await agent.run(events)
+    
+    # Check if the pipeline paused
+    if result.is_paused and result.needs_approval():
+        print_subheader("⏸️  PIPELINE PAUSED - APPROVAL REQUIRED")
+        print(f"Thread ID: {result.thread_id}")
+        
+        # Show the interrupt payload
+        payload = result.interrupt_payload
+        if payload:
+            print("\n" + payload.to_display_text())
+        
+        # Get actions needing approval
+        actions = result.state.isolation_actions
+        pending = [a for a in actions if a.requires_approval]
+        
+        # Interactive prompt for each action
+        print_subheader("Enter Your Decisions")
+        decisions = []
+        
+        for action in pending:
+            print(f"\n📋 Action: {action.action_id}")
+            print(f"   Asset: {action.target_asset_name or action.target_asset_id}")
+            print(f"   Type: {action.target_asset_type}")
+            print(f"   Method: {action.method.value}")
+            print(f"   Crown Jewel: {'YES' if action.is_crown_jewel else 'No'}")
+            
+            # Get user decision
+            while True:
+                decision_input = input("\n   Decision [a=approve / r=reject / m=modify]: ").strip().lower()
+                if decision_input in ('a', 'r', 'm'):
+                    break
+                print("   Invalid input. Enter 'a', 'r', or 'm'.")
+            
+            reason = input("   Reason: ").strip() or "User decision"
+            
+            if decision_input == 'a':
+                decision = ActionDecision.APPROVE
+            elif decision_input == 'r':
+                decision = ActionDecision.REJECT
+            else:
+                decision = ActionDecision.MODIFY
+            
+            decisions.append(ActionApprovalDecision(
+                action_id=action.action_id,
+                decision=decision,
+                reason=reason
+            ))
+        
+        # Get approver info
+        print_subheader("Approver Information")
+        approver_email = input("Your email: ").strip() or "user@example.com"
+        approver_role = input("Your role: ").strip() or "Security Analyst"
+        
+        # Build resume payload
+        resume_payload = ApprovalResumePayload(
+            approver=approver_email,
+            approver_role=approver_role,
+            decisions=decisions,
+            overall_comment="Interactive demo approval"
+        )
+        
+        # Resume the pipeline
+        print_subheader("Phase 2: Resuming Pipeline with Decisions")
+        print("Processing...\n")
+        
+        result = await agent.resume(result.thread_id, resume_payload)
+        
+    else:
+        print("\n(No approval required or auto-approved)")
+    
+    # Print final state
+    state = result.state
+    print_state_summary(state)
+    print_attack_graph_mermaid(state)
+    
+    # Print approval audit
+    if state.approvals:
+        print_subheader("Approval Audit Trail")
+        for approval in state.approvals:
+            status_icon = "✓" if approval.is_approved() else "✗"
+            print(f"  {status_icon} {approval.approval_id}")
+            print(f"    Status: {approval.status.value}")
+            print(f"    Approver: {approval.approved_by}")
+            print(f"    Role: {approval.approver_role or 'N/A'}")
+            print(f"    Reason: {approval.decision_reason}")
+    
+    print("\n✓ Interactive demo completed!")
+    return state
+
+
+async def run_programmatic_pause_resume():
+    """
+    Demo programmatic pause/resume without user interaction.
+    
+    This shows how to:
+    1. Run with simulate_approval=False
+    2. Detect paused state from RunResult
+    3. Programmatically build approval decisions
+    4. Resume the pipeline
+    
+    Useful for testing or integrating with approval systems.
+    """
+    print_header("PROGRAMMATIC PAUSE/RESUME DEMO")
+    print("\nThis demo shows pause/resume without manual interaction.")
+    print("Useful for integrating with ticketing or approval systems.")
+    
+    # Load sample events
+    print_subheader("Loading Sample Attack Data")
+    events = load_sample_events()
+    print(f"Loaded {len(events)} security events")
+    
+    # Create agent WITHOUT auto-approval
+    print_subheader("Initializing Agent (No Auto-Approval)")
+    agent = IncidentResponseAgent(simulate_approval=False)
+    print("simulate_approval=False")
+    
+    # First run - will pause at approval node
+    print_subheader("Phase 1: Running Until Approval Required")
+    result = await agent.run(events)
+    
+    if result.is_paused and result.needs_approval():
+        print(f"\n✓ Pipeline paused at thread: {result.thread_id}")
+        print(f"  Interrupt payload available: {result.interrupt_payload is not None}")
+        
+        # Programmatically approve all actions
+        print_subheader("Phase 2: Programmatically Approving All Actions")
+        
+        actions = result.state.isolation_actions
+        pending = [a for a in actions if a.requires_approval]
+        
+        decisions = [
+            ActionApprovalDecision(
+                action_id=action.action_id,
+                decision=ActionDecision.APPROVE,
+                reason="Programmatically approved by automation"
+            )
+            for action in pending
+        ]
+        
+        resume_payload = ApprovalResumePayload(
+            approver="automation@system.local",
+            approver_role="Automated Approval System",
+            decisions=decisions,
+            overall_comment="Batch approval by integration"
+        )
+        
+        # Resume
+        print(f"Resuming with {len(decisions)} approvals...")
+        result = await agent.resume(result.thread_id, resume_payload)
+        print("✓ Pipeline resumed and completed")
+    else:
+        print("No approval pause detected")
+    
+    # Print summary
+    state = result.state
+    print_state_summary(state)
+    
+    # Show approvals
+    if state.approvals:
+        print_subheader("Programmatic Approvals Recorded")
+        for approval in state.approvals:
+            print(f"  - {approval.approval_id}: {approval.status.value}")
+            print(f"    Approver: {approval.approved_by}")
+    
+    print("\n✓ Programmatic pause/resume demo completed!")
+    return state
+
+
 def main():
-    """Entry point for demo."""
-    asyncio.run(run_demo())
+    """
+    Entry point for demo.
+    
+    Usage:
+        python -m agentic_cyber_defense.demo                 # Standard demo
+        python -m agentic_cyber_defense.demo --interactive   # Interactive approval
+        python -m agentic_cyber_defense.demo --programmatic  # Pause/resume API demo
+    """
+    import sys
+    
+    if "--interactive" in sys.argv or "-i" in sys.argv:
+        asyncio.run(run_interactive_demo())
+    elif "--programmatic" in sys.argv or "-p" in sys.argv:
+        asyncio.run(run_programmatic_pause_resume())
+    else:
+        asyncio.run(run_demo())
 
 
 if __name__ == "__main__":

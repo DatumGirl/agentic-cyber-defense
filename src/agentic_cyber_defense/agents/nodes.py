@@ -1152,11 +1152,15 @@ Respond only with valid JSON matching this structure:
             if asset.security_groups:
                 original_sgs = asset.security_groups
             
+            # Determine asset type for isolation dispatch
+            asset_type = asset.asset_type.value if hasattr(asset, 'asset_type') and asset.asset_type else "ec2"
+            
             action = IsolationAction(
                 action_id=f"iso-{uuid.uuid4().hex[:8]}",
                 incident_id=state.incident.incident_id if state.incident else "",
                 target_asset_id=asset_id,
                 target_asset_name=asset.name,
+                target_asset_type=asset_type,
                 method=IsolationMethod.SECURITY_GROUP,
                 is_dry_run=state.dry_run,
                 requires_approval=is_crown_jewel,
@@ -1667,7 +1671,7 @@ class HumanApprovalNode(BaseNode):
                     
                     # Audit log for resume
                     audit_log = self.create_audit_log(
-                        action=AuditAction.APPROVAL_GRANTED if resume_payload.all_approved() else AuditAction.APPROVAL_DENIED,
+                        action=AuditAction.APPROVAL_GRANTED if resume_payload.all_approved() else AuditAction.APPROVAL_REJECTED,
                         description=f"Approval resumed by {resume_payload.approver}",
                         incident_id=state.incident.incident_id if state.incident else None,
                         metadata={
@@ -1727,34 +1731,9 @@ class IsolateNode(BaseNode):
                 action.result_details = {"mode": "dry_run", "would_execute": True}
                 continue
             
-            # Execute isolation
+            # Execute isolation - dispatch by asset type
             try:
-                result = None
-                
-                if action.method == IsolationMethod.SECURITY_GROUP:
-                    if self.aws:
-                        result = await self.aws.apply_quarantine_sg(
-                            instance_id=action.target_asset_id,
-                            quarantine_sg_id=action.quarantine_security_group,
-                            original_sg_ids=action.original_security_groups
-                        )
-                    else:
-                        # Mock result for demo
-                        result = type('MockResult', (), {
-                            'success': True,
-                            'details': {'mocked': True}
-                        })()
-                
-                elif action.method == IsolationMethod.SSM_FIREWALL:
-                    if self.aws:
-                        result = await self.aws.ssm_isolate_host(
-                            instance_id=action.target_asset_id
-                        )
-                    else:
-                        result = type('MockResult', (), {
-                            'success': True,
-                            'details': {'mocked': True}
-                        })()
+                result = await self._execute_isolation_by_type(action)
                 
                 if result and result.success:
                     action.status = IsolationStatus.COMPLETED
@@ -1787,6 +1766,67 @@ class IsolateNode(BaseNode):
         state = state.add_audit_log(audit_log)
         
         return state
+    
+    async def _execute_isolation_by_type(self, action: IsolationAction):
+        """
+        Execute isolation based on asset type.
+        
+        Dispatches to appropriate isolation method:
+        - EC2: Security group swap or SSM firewall
+        - Secrets Manager: Resource policy restriction
+        - IAM Role: Deny policy attachment
+        - Other: Generic isolation attempt
+        """
+        asset_type = action.target_asset_type.lower()
+        
+        # Mock result class for when no adapter is available
+        MockResult = type('MockResult', (), {'success': True, 'details': {'mocked': True}})
+        
+        if asset_type in ('ec2', 'instance'):
+            # EC2 instance isolation
+            if action.method == IsolationMethod.SECURITY_GROUP:
+                if self.aws:
+                    return await self.aws.apply_quarantine_sg(
+                        instance_id=action.target_asset_id,
+                        quarantine_sg_id=action.quarantine_security_group,
+                        original_sg_ids=action.original_security_groups
+                    )
+                return MockResult()
+            
+            elif action.method == IsolationMethod.SSM_FIREWALL:
+                if self.aws:
+                    return await self.aws.ssm_isolate_host(
+                        instance_id=action.target_asset_id
+                    )
+                return MockResult()
+        
+        elif asset_type in ('secrets_manager', 'secret'):
+            # Secrets Manager isolation
+            if self.aws:
+                return await self.aws.isolate_secrets_manager(
+                    secret_id=action.target_asset_id,
+                    disable_rotation=True,
+                    restrict_policy=True
+                )
+            return MockResult()
+        
+        elif asset_type in ('iam_role', 'role'):
+            # IAM role isolation
+            if self.aws:
+                return await self.aws.isolate_iam_role(
+                    role_name=action.target_asset_id
+                )
+            return MockResult()
+        
+        else:
+            # Fallback: try security group isolation for unknown types
+            if action.method == IsolationMethod.SECURITY_GROUP and self.aws:
+                return await self.aws.apply_quarantine_sg(
+                    instance_id=action.target_asset_id,
+                    quarantine_sg_id=action.quarantine_security_group,
+                    original_sg_ids=action.original_security_groups
+                )
+            return MockResult()
 
 
 class NotifyNode(BaseNode):

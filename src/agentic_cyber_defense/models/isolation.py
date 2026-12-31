@@ -47,6 +47,7 @@ class IsolationAction(BaseModel):
     # Target
     target_asset_id: str = Field(..., description="Asset to isolate")
     target_asset_name: Optional[str] = Field(None, description="Asset name for logging")
+    target_asset_type: str = Field(default="ec2", description="Asset type (ec2, secrets_manager, iam_role, etc.)")
     
     # Configuration
     method: IsolationMethod = Field(..., description="Isolation method to use")

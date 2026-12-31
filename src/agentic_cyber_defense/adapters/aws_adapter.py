@@ -155,6 +155,62 @@ class AWSAdapter(ABC):
     ) -> List[Dict[str, Any]]:
         """List AWS resources for asset inventory."""
         pass
+    
+    @abstractmethod
+    async def isolate_secrets_manager(
+        self,
+        secret_id: str,
+        disable_rotation: bool = True,
+        restrict_policy: bool = True
+    ) -> AWSOperationResult:
+        """
+        Isolate a Secrets Manager secret.
+        
+        Args:
+            secret_id: ARN or name of the secret
+            disable_rotation: Whether to disable rotation
+            restrict_policy: Whether to apply restrictive resource policy
+            
+        Returns:
+            Operation result with details
+        """
+        pass
+    
+    @abstractmethod
+    async def restore_secrets_manager(
+        self,
+        secret_id: str,
+        original_policy: Optional[Dict[str, Any]] = None
+    ) -> AWSOperationResult:
+        """Restore Secrets Manager access (rollback)."""
+        pass
+    
+    @abstractmethod
+    async def isolate_iam_role(
+        self,
+        role_name: str,
+        deny_policy_arn: Optional[str] = None
+    ) -> AWSOperationResult:
+        """
+        Isolate an IAM role by attaching deny-all policy.
+        
+        Args:
+            role_name: Name of the IAM role
+            deny_policy_arn: Custom deny policy ARN (uses default if None)
+            
+        Returns:
+            Operation result with details
+        """
+        pass
+    
+    @abstractmethod
+    async def restore_iam_role(
+        self,
+        role_name: str,
+        deny_policy_arn: str
+    ) -> AWSOperationResult:
+        """Restore IAM role by removing deny policy."""
+        pass
 
 
 class MockAWSAdapter(AWSAdapter):
@@ -521,4 +577,95 @@ class MockAWSAdapter(AWSAdapter):
     
     def get_operation_log(self) -> List[Dict[str, Any]]:
         """Get all logged operations."""
-        return self._operation_log.copy()
+        return self._operation_log
+    
+    async def isolate_secrets_manager(
+        self,
+        secret_id: str,
+        disable_rotation: bool = True,
+        restrict_policy: bool = True
+    ) -> AWSOperationResult:
+        """
+        Mock Secrets Manager isolation.
+        
+        In production this would:
+        1. Disable rotation
+        2. Apply restrictive resource policy denying all access
+        3. Optionally rotate the secret value immediately
+        """
+        result = AWSOperationResult(
+            success=True,
+            operation="isolate_secrets_manager",
+            resource_id=secret_id,
+            details={
+                "rotation_disabled": disable_rotation,
+                "policy_restricted": restrict_policy,
+                "original_policy": {"Version": "2012-10-17", "Statement": []},
+                "isolation_method": "resource_policy_deny_all"
+            }
+        )
+        
+        self._log_operation(result)
+        return result
+    
+    async def restore_secrets_manager(
+        self,
+        secret_id: str,
+        original_policy: Optional[Dict[str, Any]] = None
+    ) -> AWSOperationResult:
+        """Mock Secrets Manager restore."""
+        result = AWSOperationResult(
+            success=True,
+            operation="restore_secrets_manager",
+            resource_id=secret_id,
+            details={
+                "rotation_enabled": True,
+                "policy_restored": True
+            }
+        )
+        
+        self._log_operation(result)
+        return result
+    
+    async def isolate_iam_role(
+        self,
+        role_name: str,
+        deny_policy_arn: Optional[str] = None
+    ) -> AWSOperationResult:
+        """
+        Mock IAM role isolation.
+        
+        In production this would attach a deny-all managed policy.
+        """
+        policy_arn = deny_policy_arn or "arn:aws:iam::123456789012:policy/DenyAllAccess"
+        
+        result = AWSOperationResult(
+            success=True,
+            operation="isolate_iam_role",
+            resource_id=role_name,
+            details={
+                "deny_policy_attached": policy_arn,
+                "isolation_method": "deny_policy"
+            }
+        )
+        
+        self._log_operation(result)
+        return result
+    
+    async def restore_iam_role(
+        self,
+        role_name: str,
+        deny_policy_arn: str
+    ) -> AWSOperationResult:
+        """Mock IAM role restore."""
+        result = AWSOperationResult(
+            success=True,
+            operation="restore_iam_role",
+            resource_id=role_name,
+            details={
+                "deny_policy_detached": deny_policy_arn
+            }
+        )
+        
+        self._log_operation(result)
+        return result.copy()

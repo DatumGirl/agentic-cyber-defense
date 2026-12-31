@@ -13,12 +13,56 @@ import uuid
 from datetime import datetime
 from typing import Dict, Any, Optional, Callable, List, Union
 from enum import Enum
+from dataclasses import dataclass, field
 
 from langgraph.graph import StateGraph, END
 from langgraph.checkpoint.memory import MemorySaver
-from langgraph.types import Command
+from langgraph.types import Command, interrupt
 
-from ..models import GraphState, PipelinePhase, ApprovalResumePayload
+from .checkpointer import create_checkpointer, CheckpointerError, MissingDependencyError
+
+from ..models import GraphState, PipelinePhase, ApprovalResumePayload, InterruptPayload
+
+
+@dataclass
+class RunResult:
+    """
+    Result of running the incident response pipeline.
+    
+    This class clearly indicates whether the run completed or paused,
+    providing the information needed to resume interrupted runs.
+    """
+    # The current state (may be partial if interrupted)
+    state: GraphState
+    
+    # Whether the run is paused waiting for approval
+    is_paused: bool = False
+    
+    # Thread ID for resuming (always set for checkpointed runs)
+    thread_id: str = ""
+    
+    # Interrupt payload if paused (contains approval request details)
+    interrupt_payload: Optional[InterruptPayload] = None
+    
+    # Whether the run completed successfully
+    is_complete: bool = False
+    
+    # Error message if run failed
+    error: Optional[str] = None
+    
+    def needs_approval(self) -> bool:
+        """Check if this run needs human approval to continue."""
+        return self.is_paused and self.interrupt_payload is not None
+    
+    def get_pending_actions(self) -> List[Dict[str, Any]]:
+        """Get the actions pending approval."""
+        if not self.interrupt_payload:
+            return []
+        return self.interrupt_payload.proposed_actions
+    
+    def __repr__(self) -> str:
+        status = "PAUSED" if self.is_paused else ("COMPLETE" if self.is_complete else "ERROR")
+        return f"RunResult(status={status}, thread_id={self.thread_id})"
 from ..llm import LLMProvider, FakeLLMProvider, TieredModelRouter
 from ..adapters import AWSAdapter, DatabricksAdapter, NotificationAdapter
 from ..adapters import MockAWSAdapter, MockDatabricksAdapter, MockNotificationAdapter
@@ -68,6 +112,8 @@ class IncidentResponseAgent:
         dry_run: bool = False,
         confidence_threshold: float = 0.7,
         use_checkpointing: bool = True,
+        checkpointer_type: Optional[str] = None,
+        checkpointer_config: Optional[Dict[str, Any]] = None,
         approval_callback: Optional[Callable] = None,
         simulate_approval: bool = False
     ):
@@ -82,6 +128,10 @@ class IncidentResponseAgent:
             dry_run: If True, don't execute actual changes
             confidence_threshold: Minimum confidence for automatic actions
             use_checkpointing: If True, enable state checkpointing
+            checkpointer_type: Type of checkpointer ('memory', 'postgres', 'dynamodb').
+                              Set via CHECKPOINTER_TYPE env var or defaults to 'memory'.
+            checkpointer_config: Configuration dict for the checkpointer.
+                                See checkpointer.py for supported options.
             approval_callback: Callback for handling approval requests
             simulate_approval: If True, auto-approve instead of interrupt (for demos/tests)
         """
@@ -110,8 +160,13 @@ class IncidentResponseAgent:
         # Build graph
         self.graph = self._build_graph()
         
-        # Set up checkpointing
-        self.checkpointer = MemorySaver() if use_checkpointing else None
+        # Set up checkpointing (supports memory, postgres, dynamodb)
+        self.checkpointer = None
+        if use_checkpointing:
+            self.checkpointer = create_checkpointer(
+                checkpointer_type=checkpointer_type,
+                config=checkpointer_config
+            )
         
         # Compile the graph
         self.app = self.graph.compile(
@@ -225,7 +280,7 @@ class IncidentResponseAgent:
         raw_events: List[Dict[str, Any]],
         config: Optional[Dict[str, Any]] = None,
         thread_id: Optional[str] = None
-    ) -> Union[GraphState, Dict[str, Any]]:
+    ) -> RunResult:
         """
         Run the incident response pipeline.
         
@@ -235,7 +290,10 @@ class IncidentResponseAgent:
             thread_id: Optional thread ID for resuming interrupted runs
             
         Returns:
-            Final GraphState with results, or interrupt info if paused
+            RunResult indicating completion status, with:
+            - is_paused=True if waiting for approval (check interrupt_payload)
+            - is_complete=True if pipeline finished
+            - thread_id for resuming paused runs
         """
         # Initialize state
         run_id = thread_id or f"run-{uuid.uuid4().hex[:12]}"
@@ -262,31 +320,100 @@ class IncidentResponseAgent:
                 initial_state,
                 config=run_config
             )
-            # LangGraph returns a dict, convert back to GraphState
+            
+            # Convert result to GraphState
             if isinstance(result, dict):
-                return GraphState.model_validate(result)
-            return result
+                state = GraphState.model_validate(result)
+            else:
+                state = result
+            
+            # Check if the graph paused due to interrupt
+            # LangGraph stores interrupt info in the checkpoint
+            is_paused, interrupt_payload = self._check_interrupt_status(run_id)
+            
+            if is_paused:
+                return RunResult(
+                    state=state,
+                    is_paused=True,
+                    thread_id=run_id,
+                    interrupt_payload=interrupt_payload,
+                    is_complete=False
+                )
+            
+            # Check if pipeline completed
+            is_complete = state.phase == PipelinePhase.COMPLETED
+            
+            return RunResult(
+                state=state,
+                is_paused=False,
+                thread_id=run_id,
+                is_complete=is_complete
+            )
+            
         except Exception as e:
-            # Return error state
-            return initial_state.mark_failed(str(e))
+            # Return error result
+            return RunResult(
+                state=initial_state.mark_failed(str(e)),
+                is_paused=False,
+                thread_id=run_id,
+                is_complete=False,
+                error=str(e)
+            )
+    
+    def _check_interrupt_status(
+        self, 
+        thread_id: str
+    ) -> tuple[bool, Optional[InterruptPayload]]:
+        """
+        Check if a run is paused due to interrupt.
+        
+        Returns:
+            Tuple of (is_paused, interrupt_payload)
+        """
+        if not self.checkpointer:
+            return False, None
+        
+        try:
+            # Get the graph state to check for pending interrupts
+            state = self.app.get_state({"configurable": {"thread_id": thread_id}})
+            
+            # LangGraph stores interrupt info in state.tasks when interrupted
+            if state and hasattr(state, 'tasks') and state.tasks:
+                for task in state.tasks:
+                    if hasattr(task, 'interrupts') and task.interrupts:
+                        # Found an interrupt - extract the payload
+                        interrupt_data = task.interrupts[0].value
+                        if isinstance(interrupt_data, dict):
+                            try:
+                                payload = InterruptPayload.model_validate(interrupt_data)
+                                return True, payload
+                            except Exception:
+                                # Return raw dict as payload with minimal info
+                                return True, None
+                        return True, None
+            return False, None
+        except Exception:
+            return False, None
     
     def run_sync(
         self,
         raw_events: List[Dict[str, Any]],
-        config: Optional[Dict[str, Any]] = None
-    ) -> GraphState:
+        config: Optional[Dict[str, Any]] = None,
+        thread_id: Optional[str] = None
+    ) -> RunResult:
         """
         Synchronous version of run for simple usage.
         
         Args:
             raw_events: Raw security events to process
             config: Optional configuration overrides
+            thread_id: Optional thread ID for resuming interrupted runs
             
         Returns:
-            Final GraphState with results
+            RunResult with completion status and state
         """
         import asyncio
-        return asyncio.run(self.run(raw_events, config))
+        return asyncio.run(self.run(raw_events, config, thread_id))
     
     def get_checkpoint(self, thread_id: str) -> Optional[Dict[str, Any]]:
         """Get checkpoint for a run."""
@@ -302,7 +429,7 @@ class IncidentResponseAgent:
         self,
         thread_id: str,
         approval_payload: Union[ApprovalResumePayload, Dict[str, Any]]
-    ) -> GraphState:
+    ) -> RunResult:
         """
         Resume an interrupted run with approval decisions.
         
@@ -314,7 +441,7 @@ class IncidentResponseAgent:
             approval_payload: Approval decisions (ApprovalResumePayload or dict)
             
         Returns:
-            Updated GraphState after pipeline completes
+            RunResult with completion status and final state
             
         Raises:
             ValueError: If no checkpoint found or run not interrupted
@@ -336,8 +463,30 @@ class IncidentResponseAgent:
             )
             
             if isinstance(result, dict):
-                return GraphState.model_validate(result)
-            return result
+                state = GraphState.model_validate(result)
+            else:
+                state = result
+            
+            # Check if still paused (another interrupt)
+            is_paused, interrupt_payload = self._check_interrupt_status(thread_id)
+            
+            if is_paused:
+                return RunResult(
+                    state=state,
+                    is_paused=True,
+                    thread_id=thread_id,
+                    interrupt_payload=interrupt_payload,
+                    is_complete=False
+                )
+            
+            is_complete = state.phase == PipelinePhase.COMPLETED
+            
+            return RunResult(
+                state=state,
+                is_paused=False,
+                thread_id=thread_id,
+                is_complete=is_complete
+            )
         except Exception as e:
             raise ValueError(f"Failed to resume run {thread_id}: {e}")
     
@@ -345,7 +494,7 @@ class IncidentResponseAgent:
         self,
         thread_id: str,
         approval_payload: Union[ApprovalResumePayload, Dict[str, Any]]
-    ) -> GraphState:
+    ) -> RunResult:
         """
         Synchronous version of resume.
         
@@ -354,7 +503,7 @@ class IncidentResponseAgent:
             approval_payload: Approval decisions
             
         Returns:
-            Updated GraphState after pipeline completes
+            RunResult with completion status and final state
         """
         import asyncio
         return asyncio.run(self.resume(thread_id, approval_payload))

@@ -2,7 +2,7 @@
 LangGraph agent implementation for incident response.
 """
 
-from .incident_response_agent import IncidentResponseAgent, create_agent
+from .incident_response_agent import IncidentResponseAgent, create_agent, RunResult
 from .nodes import (
     IngestNode,
     DetectClassifyNode,
@@ -15,10 +15,18 @@ from .nodes import (
     NotifyNode,
     AuditNode,
 )
+from .checkpointer import (
+    create_checkpointer,
+    get_available_checkpointers,
+    CheckpointerType,
+    CheckpointerError,
+    MissingDependencyError,
+)
 
 __all__ = [
     "IncidentResponseAgent",
     "create_agent",
+    "RunResult",
     "IngestNode",
     "DetectClassifyNode",
     "BuildAttackGraphNode",
@@ -29,4 +37,10 @@ __all__ = [
     "IsolateNode",
     "NotifyNode",
     "AuditNode",
+    # Checkpointer utilities
+    "create_checkpointer",
+    "get_available_checkpointers",
+    "CheckpointerType",
+    "CheckpointerError",
+    "MissingDependencyError",
 ]

@@ -228,9 +228,10 @@ class TestIncidentResponseAgent:
         
         result = await agent.run(events)
         
-        assert result.phase == PipelinePhase.COMPLETED
-        assert len(result.security_events) > 0
-        assert len(result.audit_logs) > 0
+        # run() returns RunResult; access state via result.state
+        assert result.is_complete or result.state.phase == PipelinePhase.COMPLETED
+        assert len(result.state.security_events) > 0
+        assert len(result.state.audit_logs) > 0
     
     @pytest.mark.asyncio
     async def test_handles_empty_events(self):
@@ -239,8 +240,9 @@ class TestIncidentResponseAgent:
         
         result = await agent.run([])
         
-        assert result.phase == PipelinePhase.COMPLETED
-        assert len(result.security_events) == 0
+        # run() returns RunResult
+        assert result.is_complete or result.state.phase == PipelinePhase.COMPLETED
+        assert len(result.state.security_events) == 0
     
     @pytest.mark.asyncio
     async def test_dry_run_mode(self):
@@ -259,8 +261,9 @@ class TestIncidentResponseAgent:
         
         result = await agent.run(events)
         
+        # run() returns RunResult; access state via result.state
         # Isolation actions should be in dry_run status
-        for action in result.isolation_actions:
+        for action in result.state.isolation_actions:
             if action.success:
                 assert action.status.value == "dry_run"
     
@@ -284,9 +287,10 @@ class TestIncidentResponseAgent:
         
         result = await agent.run(events)
         
+        # run() returns RunResult; access state via result.state
         # Should have approval requests for Crown Jewels
         crown_jewel_actions = [
-            a for a in result.isolation_actions
+            a for a in result.state.isolation_actions
             if a.is_crown_jewel
         ]
         
@@ -309,9 +313,10 @@ class TestIncidentResponseAgent:
         
         result = await agent.run(events)
         
+        # run() returns RunResult; access state via result.state
         # Fake LLM should report some token usage
-        assert result.total_tokens_used >= 0
-        assert result.total_cost_usd >= 0
+        assert result.state.total_tokens_used >= 0
+        assert result.state.total_cost_usd >= 0
     
     @pytest.mark.asyncio
     async def test_audit_trail(self):
@@ -328,10 +333,11 @@ class TestIncidentResponseAgent:
         
         result = await agent.run(events)
         
-        assert len(result.audit_logs) > 0
+        # run() returns RunResult; access state via result.state
+        assert len(result.state.audit_logs) > 0
         
         # Should have ingestion audit log
-        ingest_logs = [l for l in result.audit_logs if l.action.value == "event_ingested"]
+        ingest_logs = [l for l in result.state.audit_logs if l.action.value == "event_ingested"]
         assert len(ingest_logs) > 0
 
 
@@ -371,12 +377,13 @@ class TestTieredRouting:
         
         result = await agent.run(events)
         
+        # run() returns RunResult; access state via result.state
         # Token count should be accumulated from all LLM calls
-        assert result.total_tokens_used >= 0
+        assert result.state.total_tokens_used >= 0
         
         # With FakeLLM, we expect some usage
         # The FakeLLM reports usage on each call
-        assert result.total_cost_usd >= 0.0
+        assert result.state.total_cost_usd >= 0.0
 
 
 class TestRateLimitEnforcement:
@@ -451,11 +458,12 @@ class TestStatePropagation:
         
         result = await agent.run(events)
         
+        # run() returns RunResult; access state via result.state
         # Mitigation plan should be present
-        assert result.mitigation_plan is not None
+        assert result.state.mitigation_plan is not None
         
         # Plan should have steps
-        assert result.mitigation_plan.total_steps >= 0
+        assert result.state.mitigation_plan.total_steps >= 0
     
     @pytest.mark.asyncio
     async def test_token_cost_in_final_state(self):
@@ -473,10 +481,11 @@ class TestStatePropagation:
         
         result = await agent.run(events)
         
+        # run() returns RunResult; access state via result.state
         # State should have token tracking fields populated
-        assert hasattr(result, 'total_tokens_used')
-        assert hasattr(result, 'total_cost_usd')
+        assert hasattr(result.state, 'total_tokens_used')
+        assert hasattr(result.state, 'total_cost_usd')
         
         # Values should be numeric
-        assert isinstance(result.total_tokens_used, (int, float))
-        assert isinstance(result.total_cost_usd, (int, float))
+        assert isinstance(result.state.total_tokens_used, (int, float))
+        assert isinstance(result.state.total_cost_usd, (int, float))
