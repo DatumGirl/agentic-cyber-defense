@@ -150,24 +150,30 @@ class FakeLLMProvider(LLMProvider):
         prompt: str,
         system_prompt: Optional[str]
     ) -> str:
-        """Generate response based on prompt content."""
+        """
+        Generate response based on prompt content.
+        
+        Order matters: check more specific keywords first (mitigation, plan)
+        before general ones (attack) to avoid false positives when attack
+        context appears in mitigation plan prompts.
+        """
         prompt_lower = prompt.lower()
         
-        # Attack classification responses
-        if "classify" in prompt_lower or "attack" in prompt_lower:
-            return self._get_attack_classification_response()
-        
-        # Mitigation plan responses
-        if "mitigation" in prompt_lower or "plan" in prompt_lower:
+        # Mitigation plan responses (check first as 'attack' appears in many prompts)
+        if "mitigation" in prompt_lower or ("plan" in prompt_lower and "step" in prompt_lower):
             return self._get_mitigation_response()
+        
+        # Isolation recommendations
+        if "isolate" in prompt_lower or "quarantine" in prompt_lower:
+            return self._get_isolation_response()
         
         # Prioritization responses
         if "prioritize" in prompt_lower or "critical" in prompt_lower:
             return self._get_prioritization_response()
         
-        # Isolation recommendations
-        if "isolate" in prompt_lower or "quarantine" in prompt_lower:
-            return self._get_isolation_response()
+        # Attack classification responses (more general, check last)
+        if "classify" in prompt_lower or "attack" in prompt_lower or "mitre" in prompt_lower:
+            return self._get_attack_classification_response()
         
         # Default general security response
         return self._get_default_response()

@@ -216,16 +216,18 @@ result = await agent.run(events)
 
 The system enforces multiple guardrails:
 
-| Guardrail | Description |
-|-----------|-------------|
-| Action Allow-list | Only pre-approved action types permitted |
-| Crown Jewel Protection | Mandatory human approval for critical assets |
-| Blast Radius Check | Approval required when >70% blast radius |
-| Confidence Threshold | Approval required when confidence <70% |
-| Rate Limits | Max 10 isolations/minute |
-| Dry-run Mode | Preview all changes before execution |
-| Prompt Injection Defense | Input sanitization on all log content |
-| PII Redaction | Automatic redaction before LLM processing |
+| Guardrail | Description | Enforcement |
+|-----------|-------------|-------------|
+| Action Allow-list | Only pre-approved action types permitted | Hard block |
+| Crown Jewel Protection | Mandatory human approval for critical assets | Interrupt |
+| Blast Radius Check | Approval required when >70% blast radius | Interrupt |
+| Confidence Threshold | Approval required when confidence <70% | Interrupt |
+| Rate Limits | Max 10 isolations/minute | **Hard block** (actions rejected) |
+| Dry-run Mode | Preview all changes before execution | Soft block |
+| Prompt Injection Defense | Input sanitization on all log content | Hard block |
+| PII Redaction | Automatic redaction before LLM processing | Automatic |
+
+**Rate Limit Enforcement**: Rate limit violations immediately block the action with status `FAILED` and error `rate_limit_exceeded`. This prevents runaway automation and provides clear audit trail.
 
 ## Cost Optimization
 
@@ -233,10 +235,22 @@ The system uses tiered model routing to minimize costs:
 
 | Tier | Model | Use Case |
 |------|-------|----------|
-| Rules | None | Simple patterns |
-| Small | Claude Haiku 5.5 | Standard classification |
-| Medium | Claude Sonnet 5.5 | Complex analysis |
-| Large | Claude Opus 5.5 | Critical decisions |
+| Rules | None | Simple patterns (keyword matching, known IOCs) |
+| Small | Claude Haiku 5.5 | Standard classification (attack type, MITRE mapping) |
+| Medium | Claude Sonnet 5.5 | Complex analysis (mitigation planning) |
+| Large | Claude Opus 5.5 | Critical decisions (requires escalation) |
+
+**How Tiered Routing Works**:
+1. Each LLM call goes through the `TieredModelRouter`
+2. Router selects tier based on task type and prompt complexity
+3. Tokens and costs are tracked across all calls and propagated to final state
+4. Budget limits prevent runaway costs (default $10/run)
+
+**Model Selection by Task**:
+- `CLASSIFICATION` tasks → Small tier (fast, cheap)
+- `GENERATION` tasks → Medium tier (balanced)
+- `REASONING` tasks → Large tier (highest capability)
+- Complex prompts auto-escalate to larger tiers
 
 > **Note**: Model IDs and pricing change frequently. Verify current models at
 > https://docs.aws.amazon.com/bedrock/latest/userguide/models-supported.html
@@ -310,4 +324,6 @@ To use real services, implement the abstract adapter interfaces or configure wit
 ## Support
 
 For issues or questions, please open an issue on GitHub:
-https://github.com/your-org/agentic-cyber-defense/issues
+https://github.com/DatumGirl/agentic-cyber-defense/issues
+
+**Maintainer**: [@DatumGirl](https://github.com/DatumGirl)

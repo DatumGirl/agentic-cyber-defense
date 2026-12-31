@@ -53,7 +53,11 @@ This document describes each agent skill/capability in the Agentic AI Cybersecur
 - Rule-based detection: ~100ms, $0
 - Small LLM (Claude Haiku 5.5): ~1-2s, ~$0.001/event (estimate)
 - Medium LLM (Claude Sonnet 5.5): ~2-3s, ~$0.005/event (estimate)
-- Tiered routing optimizes by trying rules first
+- **Tiered Model Routing**: All LLM calls go through `TieredModelRouter`
+  - Routes to rules → small → medium → large based on task type
+  - Classification tasks use SMALL tier
+  - Complex prompts auto-escalate
+  - Token/cost tracking propagated to final state
 
 ---
 
@@ -213,8 +217,8 @@ This document describes each agent skill/capability in the Agentic AI Cybersecur
 
 **Guardrails**:
 - **Action allow-list**: Only approved isolation methods
-- **Rate limit**: Max 10 isolations per minute
-- **Crown Jewel check**: Mandatory human approval
+- **Rate limit**: Max 10 isolations per minute - **violations immediately block action** with `FAILED` status
+- **Crown Jewel check**: Mandatory human approval (uses LangGraph interrupt)
 - **Blast radius check**: Approval if > 70% blast radius
 - **Confidence check**: Approval if confidence < 70%
 - **Dry-run mode**: All modifications previewed
@@ -549,4 +553,6 @@ graph LR
 ## Support
 
 For issues or questions about these skills, please open an issue on GitHub:
-https://github.com/your-org/agentic-cyber-defense/issues
+https://github.com/DatumGirl/agentic-cyber-defense/issues
+
+**Maintainer**: [@DatumGirl](https://github.com/DatumGirl)

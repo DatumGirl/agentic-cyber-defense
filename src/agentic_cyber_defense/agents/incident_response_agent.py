@@ -19,7 +19,7 @@ from langgraph.checkpoint.memory import MemorySaver
 from langgraph.types import Command
 
 from ..models import GraphState, PipelinePhase, ApprovalResumePayload
-from ..llm import LLMProvider, FakeLLMProvider
+from ..llm import LLMProvider, FakeLLMProvider, TieredModelRouter
 from ..adapters import AWSAdapter, DatabricksAdapter, NotificationAdapter
 from ..adapters import MockAWSAdapter, MockDatabricksAdapter, MockNotificationAdapter
 from .nodes import (
@@ -91,6 +91,14 @@ class IncidentResponseAgent:
         self.databricks = databricks_adapter or MockDatabricksAdapter()
         self.notifications = notification_adapter or MockNotificationAdapter()
         
+        # Create tiered model router for cost/latency optimization
+        self.router = TieredModelRouter(
+            provider=self.llm,
+            cost_budget_usd=10.0,
+            prefer_rules=True,
+            confidence_escalation_threshold=confidence_threshold
+        )
+        
         self.dry_run = dry_run
         self.confidence_threshold = confidence_threshold
         self.approval_callback = approval_callback
@@ -114,6 +122,7 @@ class IncidentResponseAgent:
         """Initialize all pipeline nodes."""
         node_kwargs = {
             "llm_provider": self.llm,
+            "llm_router": self.router,  # Pass router for tiered model selection
             "aws_adapter": self.aws,
             "databricks_adapter": self.databricks,
             "notification_adapter": self.notifications

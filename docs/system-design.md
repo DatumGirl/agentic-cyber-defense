@@ -21,7 +21,6 @@ graph TB
     end
 
     subgraph "Processing Layer"
-        LAMBDA[Lambda Triggers]
         ECS[ECS Fargate Workers]
     end
 
@@ -64,7 +63,6 @@ graph TB
 
     subgraph "State Management"
         DDB[(DynamoDB Checkpoints)]
-        CACHE[ElastiCache]
     end
 
     GD --> EB
@@ -73,8 +71,7 @@ graph TB
     EDR --> SQS
 
     EB --> SQS
-    SQS --> LAMBDA
-    LAMBDA --> ECS
+    SQS --> ECS
 
     ECS --> INGEST
     INGEST --> DETECT
@@ -106,7 +103,6 @@ graph TB
     NOTIFY --> PD
 
     APPROVE --> DDB
-    INGEST --> CACHE
 ```
 
 ## LangGraph State Machine
@@ -227,11 +223,6 @@ graph TB
             ECS2[ECS Fargate - Worker 2]
             ECS3[ECS Fargate - Worker N]
         end
-        
-        subgraph "Private Subnets - Data"
-            RDS[(Aurora PostgreSQL)]
-            ELASTICACHE[ElastiCache Redis]
-        end
     end
     
     subgraph "Event Sources"
@@ -244,18 +235,17 @@ graph TB
         EVENTBRIDGE[EventBridge]
         SQS_MAIN[SQS - Main Queue]
         SQS_DLQ[SQS - Dead Letter]
-        LAMBDA_TRIGGER[Lambda - Trigger]
         SNS[SNS - Notifications]
     end
     
     subgraph "AI/ML Services"
-        BEDROCK[Bedrock - Claude]
+        BEDROCK[Bedrock - Claude 5.5]
     end
     
     subgraph "Storage"
         S3_ARTIFACTS[S3 - Artifacts]
         S3_LOGS[S3 - Logs]
-        DDB_STATE[(DynamoDB - State)]
+        DDB_STATE[(DynamoDB - State/Checkpoints)]
     end
     
     subgraph "Security"
@@ -269,14 +259,11 @@ graph TB
     SECURITYHUB --> EVENTBRIDGE
     
     EVENTBRIDGE --> SQS_MAIN
-    SQS_MAIN --> LAMBDA_TRIGGER
-    LAMBDA_TRIGGER --> ECS1
+    SQS_MAIN --> ECS1
     
     SQS_MAIN --> SQS_DLQ
     
     ECS1 --> BEDROCK
-    ECS1 --> RDS
-    ECS1 --> ELASTICACHE
     ECS1 --> DDB_STATE
     ECS1 --> SNS
     ECS1 --> S3_ARTIFACTS
@@ -300,13 +287,12 @@ graph TB
 
 **Components**:
 - **EventBridge**: Routes events based on source and severity
-- **SQS Queues**: Buffers events with dead-letter queues for failures
-- **Lambda Triggers**: Lightweight triggers to spawn ECS tasks
+- **SQS Queues**: Buffers events with dead-letter queues for failures, directly triggers ECS tasks
 
 **Cost Optimization**:
 - SQS provides natural batching
 - EventBridge rules filter low-priority events
-- Lambda cold starts avoided with provisioned concurrency for critical paths
+- ECS Fargate scales automatically based on queue depth (no cold starts like Lambda)
 
 **Latency Budget**: < 500ms from event to worker spawn
 

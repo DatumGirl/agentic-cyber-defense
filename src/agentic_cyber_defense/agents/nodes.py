@@ -21,7 +21,7 @@ from ..models import (
     ApprovalRequest, Approval, ApprovalStatus,
     AuditLog, AuditAction,
 )
-from ..llm import LLMProvider, ModelTier
+from ..llm import LLMProvider, ModelTier, TieredModelRouter, TaskType
 from ..adapters import AWSAdapter, DatabricksAdapter, NotificationAdapter
 from ..adapters.notification_adapter import NotificationChannel
 from ..guardrails import PolicyChecker, PolicyResult, RateLimiter, InputValidator, ApprovalManager
@@ -33,11 +33,13 @@ class BaseNode(ABC):
     def __init__(
         self,
         llm_provider: Optional[LLMProvider] = None,
+        llm_router: Optional[TieredModelRouter] = None,
         aws_adapter: Optional[AWSAdapter] = None,
         databricks_adapter: Optional[DatabricksAdapter] = None,
         notification_adapter: Optional[NotificationAdapter] = None
     ):
         self.llm = llm_provider
+        self.router = llm_router  # Tiered model router for cost optimization
         self.aws = aws_adapter
         self.databricks = databricks_adapter
         self.notifications = notification_adapter
@@ -245,19 +247,24 @@ class DetectClassifyNode(BaseNode):
         if not state.security_events:
             return state
         
-        # Try rule-based detection first
+        # Try rule-based detection first (no LLM cost)
         rule_detections = self._apply_rules(state.security_events)
         
-        # Use LLM for complex classification if needed
+        # Use LLM via tiered router for complex classification if needed
         llm_detections = []
-        if self.llm and len(rule_detections) < len(state.security_events):
+        if (self.llm or self.router) and len(rule_detections) < len(state.security_events):
             # Events not classified by rules need LLM
             unclassified = [
                 e for e in state.security_events
                 if e.event_id not in {d["event_id"] for d in rule_detections}
             ]
             if unclassified:
-                llm_detections = await self._classify_with_llm(unclassified, state)
+                llm_detections, tokens, cost = await self._classify_with_llm(unclassified, state)
+                # Update state with token/cost tracking
+                state = state.model_copy(update={
+                    "total_tokens_used": state.total_tokens_used + tokens,
+                    "total_cost_usd": state.total_cost_usd + cost
+                })
         
         # Merge detections
         all_detections = rule_detections + llm_detections
@@ -317,9 +324,19 @@ class DetectClassifyNode(BaseNode):
         self,
         events: List[SecurityEvent],
         state: GraphState
-    ) -> List[Dict[str, Any]]:
-        """Classify events using LLM."""
+    ) -> Tuple[List[Dict[str, Any]], int, float]:
+        """
+        Classify events using LLM via tiered router.
+        
+        Uses the router to try rules first, then small model, escalating
+        to larger models only when needed based on task complexity.
+        
+        Returns:
+            Tuple of (detections, tokens_used, cost_usd)
+        """
         detections = []
+        tokens_used = 0
+        cost_usd = 0.0
         
         # Build prompt
         event_summaries = []
@@ -358,18 +375,27 @@ Respond only with valid JSON matching this structure:
 }"""
 
         try:
-            response = await self.llm.generate(
-                prompt=prompt,
-                system_prompt=system_prompt,
-                tier=ModelTier.MEDIUM,
-                temperature=0.0
-            )
+            # Use router for tiered model selection (rules → small → medium → large)
+            if self.router:
+                response = await self.router.route(
+                    prompt=prompt,
+                    system_prompt=system_prompt,
+                    task_type=TaskType.CLASSIFICATION,
+                    required_confidence=state.confidence_threshold,
+                    temperature=0.0
+                )
+            else:
+                # Fallback to direct LLM call if no router
+                response = await self.llm.generate(
+                    prompt=prompt,
+                    system_prompt=system_prompt,
+                    tier=ModelTier.SMALL,  # Start with small for classification
+                    temperature=0.0
+                )
             
-            # Update cost tracking
-            state = state.model_copy(update={
-                "total_tokens_used": state.total_tokens_used + response.total_tokens,
-                "total_cost_usd": state.total_cost_usd + response.cost_usd
-            })
+            # Track cost/tokens
+            tokens_used = response.total_tokens
+            cost_usd = response.cost_usd
             
             # Parse response
             if response.content:
@@ -388,15 +414,17 @@ Respond only with valid JSON matching this structure:
                                 "tactic": classification.get("tactic", "TA0001"),
                                 "technique_id": classification.get("technique_id", "T1190"),
                                 "confidence": classification.get("confidence", 0.7),
-                                "method": "llm"
+                                "method": "llm",
+                                "tier_used": response.tier.value if response.tier else "unknown"
                             })
                 except json.JSONDecodeError:
                     pass
                     
         except Exception as e:
-            state = state.add_error(f"LLM classification error: {e}")
+            # Return empty results on error
+            pass
         
-        return detections
+        return detections, tokens_used, cost_usd
     
     def _create_alerts_and_attacks(
         self,
@@ -831,16 +859,18 @@ class PlanMitigationNode(BaseNode):
         # Build context for plan generation
         context = self._build_context(state)
         
-        # Generate plan with LLM
-        plan = await self._generate_plan(context, state)
+        # Generate plan with LLM via tiered router
+        plan, tokens, cost = await self._generate_plan(context, state)
         
         # Create isolation actions from plan
         isolation_actions = self._create_isolation_actions(plan, state)
         
-        # Update state
+        # Update state with plan, actions, and token/cost tracking
         state = state.model_copy(update={
             "mitigation_plan": plan,
-            "isolation_actions": isolation_actions
+            "isolation_actions": isolation_actions,
+            "total_tokens_used": state.total_tokens_used + tokens,
+            "total_cost_usd": state.total_cost_usd + cost
         })
         
         # Audit log
@@ -894,11 +924,23 @@ class PlanMitigationNode(BaseNode):
         
         return "\n".join(context_parts)
     
-    async def _generate_plan(self, context: str, state: GraphState) -> MitigationPlan:
-        """Generate mitigation plan using LLM."""
+    async def _generate_plan(
+        self, 
+        context: str, 
+        state: GraphState
+    ) -> Tuple[MitigationPlan, int, float]:
+        """
+        Generate mitigation plan using LLM via tiered router.
+        
+        Uses the router to try rules first, then small model, escalating
+        to larger models only when needed based on task complexity.
+        
+        Returns:
+            Tuple of (plan, tokens_used, cost_usd)
+        """
         default_steps = self._get_default_steps(state)
         
-        if not self.llm:
+        if not self.llm and not self.router:
             # Return default plan if no LLM
             return MitigationPlan(
                 plan_id=f"mit-{uuid.uuid4().hex[:8]}",
@@ -912,9 +954,9 @@ class PlanMitigationNode(BaseNode):
                 crown_jewels_involved=len(state.crown_jewels) > 0,
                 total_steps=len(default_steps),
                 generated_by="rules"
-            )
+            ), 0, 0.0
         
-        # Generate with LLM
+        # Generate with LLM via tiered router
         prompt = f"""Generate a mitigation plan for this security incident:
 
 {context}
@@ -952,18 +994,26 @@ Respond only with valid JSON matching this structure:
 }"""
 
         try:
-            response = await self.llm.generate(
-                prompt=prompt,
-                system_prompt=system_prompt,
-                tier=ModelTier.MEDIUM,
-                temperature=0.0
-            )
+            # Use router for tiered model selection (rules → small → medium → large)
+            if self.router:
+                response = await self.router.route(
+                    prompt=prompt,
+                    system_prompt=system_prompt,
+                    task_type=TaskType.GENERATION,
+                    required_confidence=0.8,  # Plan generation needs higher confidence
+                    temperature=0.0
+                )
+            else:
+                # Fallback to direct LLM call if no router
+                response = await self.llm.generate(
+                    prompt=prompt,
+                    system_prompt=system_prompt,
+                    tier=ModelTier.MEDIUM,
+                    temperature=0.0
+                )
             
-            # Update cost tracking
-            state = state.model_copy(update={
-                "total_tokens_used": state.total_tokens_used + response.total_tokens,
-                "total_cost_usd": state.total_cost_usd + response.cost_usd
-            })
+            tokens_used = response.total_tokens
+            cost_usd = response.cost_usd
             
             if response.content:
                 try:
@@ -1000,12 +1050,13 @@ Respond only with valid JSON matching this structure:
                         generated_by="llm",
                         confidence_score=0.85,
                         model_used=response.model
-                    )
+                    ), tokens_used, cost_usd
                 except json.JSONDecodeError:
                     pass
                     
-        except Exception as e:
-            state = state.add_error(f"LLM plan generation error: {e}")
+        except Exception:
+            # Fall through to default plan on error
+            pass
         
         # Fall back to default plan
         return MitigationPlan(
@@ -1020,7 +1071,7 @@ Respond only with valid JSON matching this structure:
             crown_jewels_involved=len(state.crown_jewels) > 0,
             total_steps=len(default_steps),
             generated_by="rules"
-        )
+        ), 0, 0.0
     
     def _get_default_steps(self, state: GraphState) -> List[MitigationStep]:
         """Get default mitigation steps."""
@@ -1146,8 +1197,24 @@ class GuardrailCheckNode(BaseNode):
         guardrail_results = []
         
         for action in state.isolation_actions:
-            # Check rate limits
+            # Check rate limits first - hard enforcement
             rate_ok, rate_msg = self.rate_limiter.check("isolation")
+            
+            # If rate limit exceeded, block action immediately
+            if not rate_ok:
+                action.status = IsolationStatus.FAILED
+                action.policy_checks_failed = ["rate_limit_exceeded"]
+                state = state.add_error(f"Action {action.action_id} rate-limited: {rate_msg}")
+                guardrail_results.append({
+                    "action_id": action.action_id,
+                    "rate_limit_ok": rate_ok,
+                    "rate_limit_message": rate_msg,
+                    "policy_result": PolicyResult.DENIED.value,
+                    "passed_rules": [],
+                    "failed_rules": ["rate_limit_exceeded"],
+                    "blocked_by_rate_limit": True
+                })
+                continue  # Skip policy checks, action is already blocked
             
             # Build action dict for policy check
             action_dict = {
@@ -1173,7 +1240,8 @@ class GuardrailCheckNode(BaseNode):
                 "rate_limit_message": rate_msg,
                 "policy_result": result.value,
                 "passed_rules": passed,
-                "failed_rules": failed
+                "failed_rules": failed,
+                "blocked_by_rate_limit": False
             }
             guardrail_results.append(check_result)
             
