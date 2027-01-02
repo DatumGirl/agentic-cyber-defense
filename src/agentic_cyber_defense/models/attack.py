@@ -9,14 +9,22 @@ from pydantic import BaseModel, Field
 
 
 class MitreAttackTactic(str, Enum):
-    """MITRE ATT&CK Enterprise Tactics."""
+    """
+    MITRE ATT&CK Enterprise Tactics (v19+).
+    
+    Note: In ATT&CK v19 (April 2026), Defense Evasion (TA0005) was retired
+    and split into two tactics:
+    - Stealth (TA0005) - hiding and blending in with legitimate activity
+    - Defense Impairment (TA0112) - breaking or disabling security controls
+    """
     RECONNAISSANCE = "TA0043"
     RESOURCE_DEVELOPMENT = "TA0042"
     INITIAL_ACCESS = "TA0001"
     EXECUTION = "TA0002"
     PERSISTENCE = "TA0003"
     PRIVILEGE_ESCALATION = "TA0004"
-    DEFENSE_EVASION = "TA0005"
+    STEALTH = "TA0005"  # Renamed from DEFENSE_EVASION in ATT&CK v19
+    DEFENSE_IMPAIRMENT = "TA0112"  # New in ATT&CK v19
     CREDENTIAL_ACCESS = "TA0006"
     DISCOVERY = "TA0007"
     LATERAL_MOVEMENT = "TA0008"
@@ -106,7 +114,8 @@ class Attack(BaseModel):
             MitreAttackTactic.EXECUTION: "Execution",
             MitreAttackTactic.PERSISTENCE: "Persistence",
             MitreAttackTactic.PRIVILEGE_ESCALATION: "Privilege Escalation",
-            MitreAttackTactic.DEFENSE_EVASION: "Defense Evasion",
+            MitreAttackTactic.STEALTH: "Stealth",  # Renamed from Defense Evasion in v19
+            MitreAttackTactic.DEFENSE_IMPAIRMENT: "Defense Impairment",  # New in v19
             MitreAttackTactic.CREDENTIAL_ACCESS: "Credential Access",
             MitreAttackTactic.DISCOVERY: "Discovery",
             MitreAttackTactic.LATERAL_MOVEMENT: "Lateral Movement",

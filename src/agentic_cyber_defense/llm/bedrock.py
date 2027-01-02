@@ -15,28 +15,35 @@ class BedrockProvider(LLMProvider):
     Amazon Bedrock LLM provider.
     
     Supports Claude models with tiered pricing:
-    - Small: Claude Instant
-    - Medium: Claude 3 Haiku
-    - Large: Claude 3 Sonnet/Opus
+    - Small: Claude Haiku 5.5 (fast, cost-effective)
+    - Medium: Claude Sonnet 5.5 (balanced)
+    - Large: Claude Opus 5.5 (highest capability)
     
-    Cost estimates (per 1M tokens):
-    - Haiku: $0.25 input / $1.25 output
-    - Sonnet: $3.00 input / $15.00 output
-    - Opus: $15.00 input / $75.00 output
+    Cost estimates (per 1M tokens, as of December 2026):
+    - Haiku 5.5: ~$0.25 input / $1.25 output (estimate)
+    - Sonnet 5.5: ~$3.00 input / $15.00 output (estimate)
+    - Opus 5.5: ~$15.00 input / $75.00 output (estimate)
+    
+    Note: Model IDs and pricing should be verified against current AWS docs:
+    https://docs.aws.amazon.com/bedrock/latest/userguide/models-supported.html
+    
+    Models use inference profile IDs (global./us./eu. prefix) for cross-region
+    routing. Use in-region IDs for data residency requirements.
     """
     
-    # Model mappings by tier
+    # Model mappings by tier (December 2026 - verify against AWS docs)
+    # Using global inference profiles for cross-region availability
     TIER_MODELS = {
-        ModelTier.SMALL: "anthropic.claude-instant-v1",
-        ModelTier.MEDIUM: "anthropic.claude-3-haiku-20240307-v1:0",
-        ModelTier.LARGE: "anthropic.claude-3-sonnet-20240229-v1:0",
+        ModelTier.SMALL: "global.anthropic.claude-haiku-5-5",
+        ModelTier.MEDIUM: "global.anthropic.claude-sonnet-5-5",
+        ModelTier.LARGE: "global.anthropic.claude-opus-5-5",
     }
     
-    # Cost per 1M tokens (input, output)
+    # Cost per 1M tokens (input, output) - estimates, verify with AWS pricing
     TIER_COSTS = {
-        ModelTier.SMALL: (0.80, 2.40),      # Claude Instant
-        ModelTier.MEDIUM: (0.25, 1.25),     # Haiku
-        ModelTier.LARGE: (3.00, 15.00),     # Sonnet
+        ModelTier.SMALL: (0.25, 1.25),      # Haiku 5.5 (estimate)
+        ModelTier.MEDIUM: (3.00, 15.00),    # Sonnet 5.5 (estimate)
+        ModelTier.LARGE: (15.00, 75.00),    # Opus 5.5 (estimate)
     }
     
     def __init__(

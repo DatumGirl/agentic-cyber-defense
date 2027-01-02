@@ -49,10 +49,10 @@ This document describes each agent skill/capability in the Agentic AI Cybersecur
 
 **Approval Requirements**: None - read-only analysis
 
-**Cost/Latency Notes**:
+**Cost/Latency Notes** (estimates, verify with current AWS Bedrock pricing):
 - Rule-based detection: ~100ms, $0
-- Small LLM (Claude Instant): ~1-2s, ~$0.001/event
-- Medium LLM (Claude Haiku): ~2-3s, ~$0.005/event
+- Small LLM (Claude Haiku 5.5): ~1-2s, ~$0.001/event (estimate)
+- Medium LLM (Claude Sonnet 5.5): ~2-3s, ~$0.005/event (estimate)
 - Tiered routing optimizes by trying rules first
 
 ---

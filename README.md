@@ -112,7 +112,7 @@ The demo runs with mock adapters - no AWS or Databricks credentials required.
 make demo
 
 # Or directly
-PYTHONPATH=src python -m agentic_cyber_defense.demo
+PYTHONPATH=src python3 -m agentic_cyber_defense.demo
 ```
 
 ### Run Tests
@@ -226,14 +226,18 @@ The system enforces multiple guardrails:
 
 The system uses tiered model routing to minimize costs:
 
-| Tier | Model | Use Case | Cost/1K tokens |
-|------|-------|----------|----------------|
-| Rules | None | Simple patterns | $0 |
-| Small | Claude Instant | Standard classification | $0.0008 |
-| Medium | Claude 3 Haiku | Complex analysis | $0.00025 |
-| Large | Claude 3 Sonnet | Critical decisions | $0.003 |
+| Tier | Model | Use Case |
+|------|-------|----------|
+| Rules | None | Simple patterns |
+| Small | Claude Haiku 5.5 | Standard classification |
+| Medium | Claude Sonnet 5.5 | Complex analysis |
+| Large | Claude Opus 5.5 | Critical decisions |
 
-Estimated cost: ~$10-15 per 1000 incidents processed.
+> **Note**: Model IDs and pricing change frequently. Verify current models at
+> https://docs.aws.amazon.com/bedrock/latest/userguide/models-supported.html
+> and pricing at https://aws.amazon.com/bedrock/pricing/
+
+Estimated cost: ~$15-20 per 1000 incidents processed (estimate, verify with current pricing).
 
 ## Infrastructure Deployment
 

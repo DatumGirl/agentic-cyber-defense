@@ -3,14 +3,14 @@
 
 terraform {
   required_version = ">= 1.0"
-  
+
   required_providers {
     aws = {
       source  = "hashicorp/aws"
       version = "~> 5.0"
     }
   }
-  
+
   # Uncomment for remote state
   # backend "s3" {
   #   bucket = "your-terraform-state-bucket"
@@ -21,7 +21,7 @@ terraform {
 
 provider "aws" {
   region = var.aws_region
-  
+
   default_tags {
     tags = {
       Project     = "agentic-cyber-defense"
@@ -67,7 +67,7 @@ resource "aws_vpc" "main" {
   cidr_block           = var.vpc_cidr
   enable_dns_hostnames = true
   enable_dns_support   = true
-  
+
   tags = {
     Name = "cyber-defense-vpc"
   }
@@ -75,7 +75,7 @@ resource "aws_vpc" "main" {
 
 resource "aws_internet_gateway" "main" {
   vpc_id = aws_vpc.main.id
-  
+
   tags = {
     Name = "cyber-defense-igw"
   }
@@ -87,9 +87,9 @@ resource "aws_subnet" "public" {
   vpc_id            = aws_vpc.main.id
   cidr_block        = cidrsubnet(var.vpc_cidr, 8, count.index)
   availability_zone = data.aws_availability_zones.available.names[count.index]
-  
+
   map_public_ip_on_launch = true
-  
+
   tags = {
     Name = "cyber-defense-public-${count.index + 1}"
     Type = "public"
@@ -102,7 +102,7 @@ resource "aws_subnet" "private" {
   vpc_id            = aws_vpc.main.id
   cidr_block        = cidrsubnet(var.vpc_cidr, 8, count.index + 10)
   availability_zone = data.aws_availability_zones.available.names[count.index]
-  
+
   tags = {
     Name = "cyber-defense-private-${count.index + 1}"
     Type = "private"
@@ -112,7 +112,7 @@ resource "aws_subnet" "private" {
 # NAT Gateway
 resource "aws_eip" "nat" {
   domain = "vpc"
-  
+
   tags = {
     Name = "cyber-defense-nat-eip"
   }
@@ -121,23 +121,23 @@ resource "aws_eip" "nat" {
 resource "aws_nat_gateway" "main" {
   allocation_id = aws_eip.nat.id
   subnet_id     = aws_subnet.public[0].id
-  
+
   tags = {
     Name = "cyber-defense-nat"
   }
-  
+
   depends_on = [aws_internet_gateway.main]
 }
 
 # Route tables
 resource "aws_route_table" "public" {
   vpc_id = aws_vpc.main.id
-  
+
   route {
     cidr_block = "0.0.0.0/0"
     gateway_id = aws_internet_gateway.main.id
   }
-  
+
   tags = {
     Name = "cyber-defense-public-rt"
   }
@@ -145,12 +145,12 @@ resource "aws_route_table" "public" {
 
 resource "aws_route_table" "private" {
   vpc_id = aws_vpc.main.id
-  
+
   route {
     cidr_block     = "0.0.0.0/0"
     nat_gateway_id = aws_nat_gateway.main.id
   }
-  
+
   tags = {
     Name = "cyber-defense-private-rt"
   }
@@ -177,10 +177,10 @@ resource "aws_security_group" "quarantine" {
   name        = "cyber-defense-quarantine"
   description = "Quarantine security group - blocks all traffic"
   vpc_id      = aws_vpc.main.id
-  
+
   # No ingress rules - blocks all inbound
   # No egress rules - blocks all outbound
-  
+
   tags = {
     Name    = "cyber-defense-quarantine"
     Purpose = "incident-response-isolation"
@@ -192,14 +192,14 @@ resource "aws_security_group" "ecs_tasks" {
   name        = "cyber-defense-ecs-tasks"
   description = "Security group for ECS Fargate tasks"
   vpc_id      = aws_vpc.main.id
-  
+
   egress {
     from_port   = 0
     to_port     = 0
     protocol    = "-1"
     cidr_blocks = ["0.0.0.0/0"]
   }
-  
+
   tags = {
     Name = "cyber-defense-ecs-tasks"
   }
@@ -212,13 +212,13 @@ resource "aws_security_group" "ecs_tasks" {
 resource "aws_sqs_queue" "events" {
   name                       = "cyber-defense-events"
   visibility_timeout_seconds = 300
-  message_retention_seconds  = 1209600  # 14 days
-  
+  message_retention_seconds  = 1209600 # 14 days
+
   redrive_policy = jsonencode({
     deadLetterTargetArn = aws_sqs_queue.events_dlq.arn
     maxReceiveCount     = 3
   })
-  
+
   tags = {
     Name = "cyber-defense-events"
   }
@@ -227,7 +227,7 @@ resource "aws_sqs_queue" "events" {
 resource "aws_sqs_queue" "events_dlq" {
   name                      = "cyber-defense-events-dlq"
   message_retention_seconds = 1209600
-  
+
   tags = {
     Name = "cyber-defense-events-dlq"
   }
@@ -240,12 +240,12 @@ resource "aws_sqs_queue" "events_dlq" {
 resource "aws_cloudwatch_event_rule" "guardduty" {
   name        = "cyber-defense-guardduty"
   description = "Route GuardDuty findings to incident response"
-  
+
   event_pattern = jsonencode({
     source      = ["aws.guardduty"]
     detail-type = ["GuardDuty Finding"]
   })
-  
+
   tags = {
     Name = "cyber-defense-guardduty"
   }
@@ -259,7 +259,7 @@ resource "aws_cloudwatch_event_target" "guardduty_sqs" {
 
 resource "aws_sqs_queue_policy" "events" {
   queue_url = aws_sqs_queue.events.id
-  
+
   policy = jsonencode({
     Version = "2012-10-17"
     Statement = [
@@ -287,30 +287,30 @@ resource "aws_dynamodb_table" "checkpoints" {
   billing_mode = "PAY_PER_REQUEST"
   hash_key     = "thread_id"
   range_key    = "checkpoint_id"
-  
+
   attribute {
     name = "thread_id"
     type = "S"
   }
-  
+
   attribute {
     name = "checkpoint_id"
     type = "S"
   }
-  
+
   ttl {
     attribute_name = "ttl"
     enabled        = true
   }
-  
+
   point_in_time_recovery {
     enabled = true
   }
-  
+
   server_side_encryption {
     enabled = true
   }
-  
+
   tags = {
     Name = "cyber-defense-checkpoints"
   }
@@ -322,7 +322,7 @@ resource "aws_dynamodb_table" "checkpoints" {
 
 resource "aws_sns_topic" "alerts" {
   name = "cyber-defense-alerts"
-  
+
   tags = {
     Name = "cyber-defense-alerts"
   }
@@ -334,12 +334,12 @@ resource "aws_sns_topic" "alerts" {
 
 resource "aws_ecs_cluster" "main" {
   name = "cyber-defense"
-  
+
   setting {
     name  = "containerInsights"
     value = "enabled"
   }
-  
+
   tags = {
     Name = "cyber-defense"
   }
@@ -347,9 +347,9 @@ resource "aws_ecs_cluster" "main" {
 
 resource "aws_ecs_cluster_capacity_providers" "main" {
   cluster_name = aws_ecs_cluster.main.name
-  
+
   capacity_providers = ["FARGATE", "FARGATE_SPOT"]
-  
+
   default_capacity_provider_strategy {
     base              = 1
     weight            = 100
@@ -363,7 +363,7 @@ resource "aws_ecs_cluster_capacity_providers" "main" {
 
 resource "aws_iam_role" "ecs_task_execution" {
   name = "cyber-defense-ecs-execution"
-  
+
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
     Statement = [
@@ -385,7 +385,7 @@ resource "aws_iam_role_policy_attachment" "ecs_task_execution" {
 
 resource "aws_iam_role" "ecs_task" {
   name = "cyber-defense-ecs-task"
-  
+
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
     Statement = [
@@ -403,7 +403,7 @@ resource "aws_iam_role" "ecs_task" {
 resource "aws_iam_role_policy" "ecs_task" {
   name = "cyber-defense-task-policy"
   role = aws_iam_role.ecs_task.id
-  
+
   policy = jsonencode({
     Version = "2012-10-17"
     Statement = [
@@ -477,7 +477,7 @@ resource "aws_iam_role_policy" "ecs_task" {
 resource "aws_cloudwatch_log_group" "ecs" {
   name              = "/ecs/cyber-defense"
   retention_in_days = 30
-  
+
   tags = {
     Name = "cyber-defense-ecs-logs"
   }
