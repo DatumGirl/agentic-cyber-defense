@@ -8,7 +8,7 @@ Implements tiered model routing for cost optimization.
 from .base import LLMProvider, LLMResponse, ModelTier
 from .bedrock import BedrockProvider
 from .fake import FakeLLMProvider
-from .router import TieredModelRouter
+from .router import TieredModelRouter, TaskType
 
 __all__ = [
     "LLMProvider",
@@ -17,4 +17,5 @@ __all__ = [
     "BedrockProvider",
     "FakeLLMProvider",
     "TieredModelRouter",
+    "TaskType",
 ]

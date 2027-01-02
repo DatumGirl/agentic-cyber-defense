@@ -1,5 +1,8 @@
 """
 Approval data models for human-in-the-loop workflows.
+
+Implements LangGraph interrupt pattern for Crown Jewel and high-blast-radius
+actions that require human oversight before execution.
 """
 
 from datetime import datetime
@@ -179,3 +182,175 @@ class Approval(BaseModel):
                 "conditions": ["Notify infrastructure team after isolation"]
             }
         }
+
+
+class ActionDecision(str, Enum):
+    """Decision for a single action in an approval response."""
+    APPROVE = "approve"
+    REJECT = "reject"
+    MODIFY = "modify"
+
+
+class ActionApprovalDecision(BaseModel):
+    """
+    Decision for a single isolation action.
+    
+    Used in the resume payload when responding to an interrupt.
+    """
+    action_id: str = Field(..., description="ID of the action being decided on")
+    decision: ActionDecision = Field(..., description="Approval decision")
+    reason: str = Field(default="", description="Reason for the decision")
+    modifications: Dict[str, Any] = Field(
+        default_factory=dict, 
+        description="Modifications to apply if decision is MODIFY"
+    )
+
+
+class InterruptPayload(BaseModel):
+    """
+    Structured payload for LangGraph interrupt when human approval is required.
+    
+    This is passed to `interrupt()` and displayed to the approver to provide
+    context for their decision.
+    """
+    
+    # Identification
+    interrupt_id: str = Field(..., description="Unique interrupt identifier")
+    incident_id: str = Field(..., description="Related incident ID")
+    run_id: str = Field(..., description="Pipeline run ID")
+    
+    # Incident summary
+    incident_summary: Dict[str, Any] = Field(
+        default_factory=dict,
+        description="Summary of the incident (type, severity, timeline)"
+    )
+    
+    # Attack information
+    attack_summary: List[Dict[str, Any]] = Field(
+        default_factory=list,
+        description="Detected attacks with MITRE ATT&CK mapping"
+    )
+    
+    # Attack graph highlights
+    attack_graph_highlights: Dict[str, Any] = Field(
+        default_factory=dict,
+        description="Key attack graph metrics (blast radius, critical paths, compromised assets)"
+    )
+    
+    # Proposed isolation actions
+    proposed_actions: List[Dict[str, Any]] = Field(
+        default_factory=list,
+        description="Isolation actions requiring approval"
+    )
+    
+    # Mitigation plan
+    mitigation_plan: Dict[str, Any] = Field(
+        default_factory=dict,
+        description="Generated mitigation plan"
+    )
+    
+    # Risk assessment
+    risk_assessment: Dict[str, Any] = Field(
+        default_factory=dict,
+        description="Risk metrics (blast radius %, crown jewel count, confidence)"
+    )
+    
+    # Timing
+    created_at: datetime = Field(default_factory=datetime.utcnow)
+    timeout_minutes: int = Field(default=30, ge=1, description="Minutes before auto-escalation")
+    
+    # Escalation
+    escalation_contacts: List[str] = Field(default_factory=list, description="Contacts if timeout")
+    escalation_policy: str = Field(default="notify_manager", description="What to do on timeout")
+    
+    def to_display_text(self) -> str:
+        """Generate human-readable display text for approvers."""
+        lines = [
+            "=" * 60,
+            "⚠️  APPROVAL REQUIRED: Security Incident Response",
+            "-" * 60,
+            f"Incident: {self.incident_id}",
+            f"Run ID: {self.run_id}",
+            "",
+        ]
+        
+        # Add incident summary
+        if self.incident_summary:
+            lines.append("📋 INCIDENT SUMMARY:")
+            lines.append(f"  Type: {self.incident_summary.get('type', 'Unknown')}")
+            lines.append(f"  Priority: {self.incident_summary.get('priority', 'Unknown')}")
+            lines.append(f"  Detected: {self.incident_summary.get('detected_at', 'Unknown')}")
+            lines.append("")
+        
+        # Add attack info
+        if self.attack_summary:
+            lines.append("🎯 DETECTED ATTACKS:")
+            for attack in self.attack_summary[:3]:
+                lines.append(f"  - {attack.get('tactic', 'Unknown')} ({attack.get('severity', 'Unknown')})")
+            lines.append("")
+        
+        # Add risk assessment
+        if self.risk_assessment:
+            lines.append("⚡ RISK ASSESSMENT:")
+            lines.append(f"  Blast Radius: {self.risk_assessment.get('blast_radius_percent', 0):.0%}")
+            lines.append(f"  Crown Jewels at Risk: {self.risk_assessment.get('crown_jewels_at_risk', 0)}")
+            lines.append(f"  Confidence: {self.risk_assessment.get('confidence', 0):.0%}")
+            lines.append("")
+        
+        # Add proposed actions
+        if self.proposed_actions:
+            lines.append("🛡️ PROPOSED ISOLATION ACTIONS:")
+            for action in self.proposed_actions:
+                cj_marker = " ⚠️ CROWN JEWEL" if action.get('is_crown_jewel') else ""
+                lines.append(f"  [{action.get('action_id', 'Unknown')}] {action.get('target', 'Unknown')}{cj_marker}")
+                lines.append(f"    Method: {action.get('method', 'Unknown')}")
+            lines.append("")
+        
+        lines.append("-" * 60)
+        lines.append("Actions: [APPROVE] [REJECT] [MODIFY]")
+        lines.append("=" * 60)
+        
+        return "\n".join(lines)
+
+
+class ApprovalResumePayload(BaseModel):
+    """
+    Resume payload for LangGraph Command(resume=...) when resuming after interrupt.
+    
+    Contains approval decisions for each pending action.
+    """
+    
+    # Approver info
+    approver: str = Field(..., description="Who made the approval decision (email/username)")
+    approver_role: Optional[str] = Field(None, description="Role of the approver")
+    
+    # Decisions per action
+    decisions: List[ActionApprovalDecision] = Field(
+        ..., 
+        description="Decision for each pending action"
+    )
+    
+    # Timing
+    decided_at: datetime = Field(default_factory=datetime.utcnow)
+    
+    # Audit metadata
+    ip_address: Optional[str] = Field(None, description="IP address of approver")
+    user_agent: Optional[str] = Field(None, description="Browser/client user agent")
+    
+    # Comments
+    overall_comment: str = Field(default="", description="Overall approval comment")
+    
+    def get_decision_for_action(self, action_id: str) -> Optional[ActionApprovalDecision]:
+        """Get the decision for a specific action."""
+        for decision in self.decisions:
+            if decision.action_id == action_id:
+                return decision
+        return None
+    
+    def all_approved(self) -> bool:
+        """Check if all actions were approved."""
+        return all(d.decision == ActionDecision.APPROVE for d in self.decisions)
+    
+    def all_rejected(self) -> bool:
+        """Check if all actions were rejected."""
+        return all(d.decision == ActionDecision.REJECT for d in self.decisions)

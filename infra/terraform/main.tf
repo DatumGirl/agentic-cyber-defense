@@ -453,18 +453,22 @@ resource "aws_iam_role_policy" "ecs_task" {
         Resource = aws_dynamodb_table.checkpoints.arn
       },
       {
-        Effect   = "Allow"
-        Action   = ["bedrock:InvokeModel"]
-        Resource = "*"
-        Condition = {
-          StringEquals = {
-            "bedrock:ModelId" = [
-              "anthropic.claude-instant-v1",
-              "anthropic.claude-3-haiku-20240307-v1:0",
-              "anthropic.claude-3-sonnet-20240229-v1:0"
-            ]
-          }
-        }
+        # Claude 5.5 inference profiles for tiered model routing
+        Effect = "Allow"
+        Action = [
+          "bedrock:InvokeModel",
+          "bedrock:InvokeModelWithResponseStream"
+        ]
+        Resource = [
+          # Cross-region inference profiles for Claude 5.5
+          "arn:aws:bedrock:*::foundation-model/anthropic.claude-haiku-5-5",
+          "arn:aws:bedrock:*::foundation-model/anthropic.claude-sonnet-5-5",
+          "arn:aws:bedrock:*::foundation-model/anthropic.claude-opus-5-5",
+          # Global inference profile ARNs (prefix with region)
+          "arn:aws:bedrock:*:*:inference-profile/global.anthropic.claude-haiku-5-5",
+          "arn:aws:bedrock:*:*:inference-profile/global.anthropic.claude-sonnet-5-5",
+          "arn:aws:bedrock:*:*:inference-profile/global.anthropic.claude-opus-5-5"
+        ]
       }
     ]
   })

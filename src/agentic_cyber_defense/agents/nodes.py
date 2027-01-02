@@ -21,7 +21,7 @@ from ..models import (
     ApprovalRequest, Approval, ApprovalStatus,
     AuditLog, AuditAction,
 )
-from ..llm import LLMProvider, ModelTier
+from ..llm import LLMProvider, ModelTier, TieredModelRouter, TaskType
 from ..adapters import AWSAdapter, DatabricksAdapter, NotificationAdapter
 from ..adapters.notification_adapter import NotificationChannel
 from ..guardrails import PolicyChecker, PolicyResult, RateLimiter, InputValidator, ApprovalManager
@@ -33,11 +33,13 @@ class BaseNode(ABC):
     def __init__(
         self,
         llm_provider: Optional[LLMProvider] = None,
+        llm_router: Optional[TieredModelRouter] = None,
         aws_adapter: Optional[AWSAdapter] = None,
         databricks_adapter: Optional[DatabricksAdapter] = None,
         notification_adapter: Optional[NotificationAdapter] = None
     ):
         self.llm = llm_provider
+        self.router = llm_router  # Tiered model router for cost optimization
         self.aws = aws_adapter
         self.databricks = databricks_adapter
         self.notifications = notification_adapter
@@ -245,19 +247,24 @@ class DetectClassifyNode(BaseNode):
         if not state.security_events:
             return state
         
-        # Try rule-based detection first
+        # Try rule-based detection first (no LLM cost)
         rule_detections = self._apply_rules(state.security_events)
         
-        # Use LLM for complex classification if needed
+        # Use LLM via tiered router for complex classification if needed
         llm_detections = []
-        if self.llm and len(rule_detections) < len(state.security_events):
+        if (self.llm or self.router) and len(rule_detections) < len(state.security_events):
             # Events not classified by rules need LLM
             unclassified = [
                 e for e in state.security_events
                 if e.event_id not in {d["event_id"] for d in rule_detections}
             ]
             if unclassified:
-                llm_detections = await self._classify_with_llm(unclassified, state)
+                llm_detections, tokens, cost = await self._classify_with_llm(unclassified, state)
+                # Update state with token/cost tracking
+                state = state.model_copy(update={
+                    "total_tokens_used": state.total_tokens_used + tokens,
+                    "total_cost_usd": state.total_cost_usd + cost
+                })
         
         # Merge detections
         all_detections = rule_detections + llm_detections
@@ -317,9 +324,19 @@ class DetectClassifyNode(BaseNode):
         self,
         events: List[SecurityEvent],
         state: GraphState
-    ) -> List[Dict[str, Any]]:
-        """Classify events using LLM."""
+    ) -> Tuple[List[Dict[str, Any]], int, float]:
+        """
+        Classify events using LLM via tiered router.
+        
+        Uses the router to try rules first, then small model, escalating
+        to larger models only when needed based on task complexity.
+        
+        Returns:
+            Tuple of (detections, tokens_used, cost_usd)
+        """
         detections = []
+        tokens_used = 0
+        cost_usd = 0.0
         
         # Build prompt
         event_summaries = []
@@ -358,18 +375,27 @@ Respond only with valid JSON matching this structure:
 }"""
 
         try:
-            response = await self.llm.generate(
-                prompt=prompt,
-                system_prompt=system_prompt,
-                tier=ModelTier.MEDIUM,
-                temperature=0.0
-            )
+            # Use router for tiered model selection (rules → small → medium → large)
+            if self.router:
+                response = await self.router.route(
+                    prompt=prompt,
+                    system_prompt=system_prompt,
+                    task_type=TaskType.CLASSIFICATION,
+                    required_confidence=state.confidence_threshold,
+                    temperature=0.0
+                )
+            else:
+                # Fallback to direct LLM call if no router
+                response = await self.llm.generate(
+                    prompt=prompt,
+                    system_prompt=system_prompt,
+                    tier=ModelTier.SMALL,  # Start with small for classification
+                    temperature=0.0
+                )
             
-            # Update cost tracking
-            state = state.model_copy(update={
-                "total_tokens_used": state.total_tokens_used + response.total_tokens,
-                "total_cost_usd": state.total_cost_usd + response.cost_usd
-            })
+            # Track cost/tokens
+            tokens_used = response.total_tokens
+            cost_usd = response.cost_usd
             
             # Parse response
             if response.content:
@@ -388,15 +414,17 @@ Respond only with valid JSON matching this structure:
                                 "tactic": classification.get("tactic", "TA0001"),
                                 "technique_id": classification.get("technique_id", "T1190"),
                                 "confidence": classification.get("confidence", 0.7),
-                                "method": "llm"
+                                "method": "llm",
+                                "tier_used": response.tier.value if response.tier else "unknown"
                             })
                 except json.JSONDecodeError:
                     pass
                     
         except Exception as e:
-            state = state.add_error(f"LLM classification error: {e}")
+            # Return empty results on error
+            pass
         
-        return detections
+        return detections, tokens_used, cost_usd
     
     def _create_alerts_and_attacks(
         self,
@@ -831,16 +859,18 @@ class PlanMitigationNode(BaseNode):
         # Build context for plan generation
         context = self._build_context(state)
         
-        # Generate plan with LLM
-        plan = await self._generate_plan(context, state)
+        # Generate plan with LLM via tiered router
+        plan, tokens, cost = await self._generate_plan(context, state)
         
         # Create isolation actions from plan
         isolation_actions = self._create_isolation_actions(plan, state)
         
-        # Update state
+        # Update state with plan, actions, and token/cost tracking
         state = state.model_copy(update={
             "mitigation_plan": plan,
-            "isolation_actions": isolation_actions
+            "isolation_actions": isolation_actions,
+            "total_tokens_used": state.total_tokens_used + tokens,
+            "total_cost_usd": state.total_cost_usd + cost
         })
         
         # Audit log
@@ -894,11 +924,23 @@ class PlanMitigationNode(BaseNode):
         
         return "\n".join(context_parts)
     
-    async def _generate_plan(self, context: str, state: GraphState) -> MitigationPlan:
-        """Generate mitigation plan using LLM."""
+    async def _generate_plan(
+        self, 
+        context: str, 
+        state: GraphState
+    ) -> Tuple[MitigationPlan, int, float]:
+        """
+        Generate mitigation plan using LLM via tiered router.
+        
+        Uses the router to try rules first, then small model, escalating
+        to larger models only when needed based on task complexity.
+        
+        Returns:
+            Tuple of (plan, tokens_used, cost_usd)
+        """
         default_steps = self._get_default_steps(state)
         
-        if not self.llm:
+        if not self.llm and not self.router:
             # Return default plan if no LLM
             return MitigationPlan(
                 plan_id=f"mit-{uuid.uuid4().hex[:8]}",
@@ -912,9 +954,9 @@ class PlanMitigationNode(BaseNode):
                 crown_jewels_involved=len(state.crown_jewels) > 0,
                 total_steps=len(default_steps),
                 generated_by="rules"
-            )
+            ), 0, 0.0
         
-        # Generate with LLM
+        # Generate with LLM via tiered router
         prompt = f"""Generate a mitigation plan for this security incident:
 
 {context}
@@ -952,18 +994,26 @@ Respond only with valid JSON matching this structure:
 }"""
 
         try:
-            response = await self.llm.generate(
-                prompt=prompt,
-                system_prompt=system_prompt,
-                tier=ModelTier.MEDIUM,
-                temperature=0.0
-            )
+            # Use router for tiered model selection (rules → small → medium → large)
+            if self.router:
+                response = await self.router.route(
+                    prompt=prompt,
+                    system_prompt=system_prompt,
+                    task_type=TaskType.GENERATION,
+                    required_confidence=0.8,  # Plan generation needs higher confidence
+                    temperature=0.0
+                )
+            else:
+                # Fallback to direct LLM call if no router
+                response = await self.llm.generate(
+                    prompt=prompt,
+                    system_prompt=system_prompt,
+                    tier=ModelTier.MEDIUM,
+                    temperature=0.0
+                )
             
-            # Update cost tracking
-            state = state.model_copy(update={
-                "total_tokens_used": state.total_tokens_used + response.total_tokens,
-                "total_cost_usd": state.total_cost_usd + response.cost_usd
-            })
+            tokens_used = response.total_tokens
+            cost_usd = response.cost_usd
             
             if response.content:
                 try:
@@ -1000,12 +1050,13 @@ Respond only with valid JSON matching this structure:
                         generated_by="llm",
                         confidence_score=0.85,
                         model_used=response.model
-                    )
+                    ), tokens_used, cost_usd
                 except json.JSONDecodeError:
                     pass
                     
-        except Exception as e:
-            state = state.add_error(f"LLM plan generation error: {e}")
+        except Exception:
+            # Fall through to default plan on error
+            pass
         
         # Fall back to default plan
         return MitigationPlan(
@@ -1020,7 +1071,7 @@ Respond only with valid JSON matching this structure:
             crown_jewels_involved=len(state.crown_jewels) > 0,
             total_steps=len(default_steps),
             generated_by="rules"
-        )
+        ), 0, 0.0
     
     def _get_default_steps(self, state: GraphState) -> List[MitigationStep]:
         """Get default mitigation steps."""
@@ -1101,11 +1152,15 @@ Respond only with valid JSON matching this structure:
             if asset.security_groups:
                 original_sgs = asset.security_groups
             
+            # Determine asset type for isolation dispatch
+            asset_type = asset.asset_type.value if hasattr(asset, 'asset_type') and asset.asset_type else "ec2"
+            
             action = IsolationAction(
                 action_id=f"iso-{uuid.uuid4().hex[:8]}",
                 incident_id=state.incident.incident_id if state.incident else "",
                 target_asset_id=asset_id,
                 target_asset_name=asset.name,
+                target_asset_type=asset_type,
                 method=IsolationMethod.SECURITY_GROUP,
                 is_dry_run=state.dry_run,
                 requires_approval=is_crown_jewel,
@@ -1146,8 +1201,24 @@ class GuardrailCheckNode(BaseNode):
         guardrail_results = []
         
         for action in state.isolation_actions:
-            # Check rate limits
+            # Check rate limits first - hard enforcement
             rate_ok, rate_msg = self.rate_limiter.check("isolation")
+            
+            # If rate limit exceeded, block action immediately
+            if not rate_ok:
+                action.status = IsolationStatus.FAILED
+                action.policy_checks_failed = ["rate_limit_exceeded"]
+                state = state.add_error(f"Action {action.action_id} rate-limited: {rate_msg}")
+                guardrail_results.append({
+                    "action_id": action.action_id,
+                    "rate_limit_ok": rate_ok,
+                    "rate_limit_message": rate_msg,
+                    "policy_result": PolicyResult.DENIED.value,
+                    "passed_rules": [],
+                    "failed_rules": ["rate_limit_exceeded"],
+                    "blocked_by_rate_limit": True
+                })
+                continue  # Skip policy checks, action is already blocked
             
             # Build action dict for policy check
             action_dict = {
@@ -1173,7 +1244,8 @@ class GuardrailCheckNode(BaseNode):
                 "rate_limit_message": rate_msg,
                 "policy_result": result.value,
                 "passed_rules": passed,
-                "failed_rules": failed
+                "failed_rules": failed,
+                "blocked_by_rate_limit": False
             }
             guardrail_results.append(check_result)
             
@@ -1217,22 +1289,258 @@ class HumanApprovalNode(BaseNode):
     """
     Handles human-in-the-loop approval for high-risk actions.
     
-    Implements LangGraph interrupt pattern for Crown Jewel actions.
+    Implements LangGraph interrupt pattern:
+    - Crown Jewel actions always require approval (interrupt)
+    - High blast radius (>70%) requires approval (interrupt)
+    - Low-priority actions continue without pausing
+    
+    When interrupt is called:
+    1. Graph pauses with structured InterruptPayload
+    2. State is checkpointed (MemorySaver locally, DynamoDB/Postgres in AWS)
+    3. Approver receives payload with incident summary, attack graph, proposed actions
+    4. Resume with Command(resume=ApprovalResumePayload) carrying decisions
+    5. Decisions applied to actions, audit log records approver identity
+    
+    Timeout/escalation:
+    - Default 30 minute timeout
+    - Escalates to configured contacts on timeout
+    
+    Demo/Test mode:
+    - Set simulate_approval=True to auto-approve instead of real interrupt
+    - Useful for demos and tests that need to run to completion
     """
     
-    def __init__(self, **kwargs):
+    # Thresholds for requiring approval
+    BLAST_RADIUS_THRESHOLD = 0.7  # 70%
+    
+    def __init__(self, simulate_approval: bool = False, **kwargs):
+        """
+        Initialize the HumanApprovalNode.
+        
+        Args:
+            simulate_approval: If True, simulate approval instead of real interrupt.
+                              Used for demos and tests that need to run to completion.
+        """
         super().__init__(**kwargs)
         self.approval_manager = ApprovalManager()
+        self.simulate_approval = simulate_approval
+    
+    def _requires_interrupt(self, state: GraphState) -> bool:
+        """
+        Determine if the graph should interrupt for human approval.
+        
+        Returns True if:
+        - Any Crown Jewel assets are targeted for isolation
+        - Blast radius exceeds threshold (70%)
+        - Confidence is below threshold
+        """
+        # Check for Crown Jewel actions
+        has_crown_jewel = any(
+            a.is_crown_jewel and a.status == IsolationStatus.PENDING_APPROVAL
+            for a in state.isolation_actions
+        )
+        
+        # Check blast radius
+        high_blast_radius = False
+        if state.attack_graph and state.attack_graph.blast_radius_score:
+            high_blast_radius = state.attack_graph.blast_radius_score > self.BLAST_RADIUS_THRESHOLD
+        
+        # Check confidence
+        low_confidence = False
+        if state.attacks:
+            avg_confidence = sum(a.confidence_score for a in state.attacks) / len(state.attacks)
+            low_confidence = avg_confidence < state.confidence_threshold
+        
+        return has_crown_jewel or high_blast_radius or low_confidence
+    
+    def _build_interrupt_payload(self, state: GraphState) -> "InterruptPayload":
+        """Build the structured payload for the interrupt."""
+        from ..models.approval import InterruptPayload
+        import uuid
+        
+        # Build incident summary
+        incident_summary = {}
+        if state.incident:
+            incident_summary = {
+                "type": state.incident.incident_type,
+                "priority": state.incident.priority,
+                "title": state.incident.title,
+                "detected_at": state.incident.detected_at.isoformat() if state.incident.detected_at else None,
+                "affected_assets": len(state.incident.affected_assets),
+                "crown_jewel_involved": state.incident.crown_jewel_involved
+            }
+        
+        # Build attack summary
+        attack_summary = []
+        for attack in state.attacks[:5]:
+            attack_summary.append({
+                "attack_id": attack.attack_id,
+                "tactic": attack.primary_tactic.value,
+                "tactic_name": attack.get_tactic_names()[0] if attack.get_tactic_names() else "Unknown",
+                "severity": attack.get_severity_label(),
+                "confidence": attack.confidence_score,
+                "affected_assets": attack.affected_asset_count
+            })
+        
+        # Build attack graph highlights
+        attack_graph_highlights = {}
+        if state.attack_graph:
+            attack_graph_highlights = {
+                "total_nodes": len(state.attack_graph.nodes),
+                "total_edges": len(state.attack_graph.edges),
+                "blast_radius_count": state.attack_graph.blast_radius_count,
+                "blast_radius_percent": state.attack_graph.blast_radius_score,
+                "crown_jewels_at_risk": len([n for n in state.attack_graph.nodes if n.is_crown_jewel]),
+                "critical_paths": len(state.attack_graph.critical_paths),
+                "compromised_assets": [n.label for n in state.attack_graph.nodes if n.is_compromised][:5]
+            }
+        
+        # Build proposed actions
+        proposed_actions = []
+        for action in state.isolation_actions:
+            if action.status == IsolationStatus.PENDING_APPROVAL:
+                proposed_actions.append({
+                    "action_id": action.action_id,
+                    "target": action.target_asset_name or action.target_asset_id,
+                    "target_id": action.target_asset_id,
+                    "method": action.method.value,
+                    "is_crown_jewel": action.is_crown_jewel,
+                    "reason": action.reason,
+                    "quarantine_sg": action.quarantine_security_group
+                })
+        
+        # Build mitigation plan summary
+        mitigation_plan = {}
+        if state.mitigation_plan:
+            mitigation_plan = {
+                "title": state.mitigation_plan.title,
+                "priority": state.mitigation_plan.priority.value,
+                "total_steps": len(state.mitigation_plan.steps),
+                "crown_jewel_involved": state.mitigation_plan.crown_jewels_involved
+            }
+        
+        # Build risk assessment
+        risk_assessment = {
+            "blast_radius_percent": state.attack_graph.blast_radius_score if state.attack_graph else 0,
+            "crown_jewels_at_risk": len([a for a in state.isolation_actions if a.is_crown_jewel]),
+            "confidence": state.attacks[0].confidence_score if state.attacks else 0,
+            "severity": state.attacks[0].get_severity_label() if state.attacks else "unknown"
+        }
+        
+        return InterruptPayload(
+            interrupt_id=f"int-{uuid.uuid4().hex[:8]}",
+            incident_id=state.incident.incident_id if state.incident else state.run_id,
+            run_id=state.run_id,
+            incident_summary=incident_summary,
+            attack_summary=attack_summary,
+            attack_graph_highlights=attack_graph_highlights,
+            proposed_actions=proposed_actions,
+            mitigation_plan=mitigation_plan,
+            risk_assessment=risk_assessment,
+            timeout_minutes=30,
+            escalation_contacts=["security-team@example.com", "incident-response@example.com"],
+            escalation_policy="notify_manager"
+        )
+    
+    def _apply_resume_decisions(
+        self, 
+        state: GraphState, 
+        resume_payload: "ApprovalResumePayload"
+    ) -> GraphState:
+        """Apply approval decisions from resume payload to actions."""
+        from ..models.approval import ActionDecision
+        
+        for action in state.isolation_actions:
+            if action.status != IsolationStatus.PENDING_APPROVAL:
+                continue
+                
+            decision = resume_payload.get_decision_for_action(action.action_id)
+            if not decision:
+                continue
+            
+            if decision.decision == ActionDecision.APPROVE:
+                action.status = IsolationStatus.APPROVED
+                action.approved_by = resume_payload.approver
+                action.approval_timestamp = resume_payload.decided_at
+                
+                # Create approval record
+                approval = Approval(
+                    approval_id=f"apr-{action.action_id}",
+                    request_id=action.approval_id or action.action_id,
+                    status=ApprovalStatus.APPROVED,
+                    decision_reason=decision.reason,
+                    approved_by=resume_payload.approver,
+                    approver_role=resume_payload.approver_role,
+                    decided_at=resume_payload.decided_at,
+                    ip_address=resume_payload.ip_address
+                )
+                state.approvals.append(approval)
+                
+            elif decision.decision == ActionDecision.REJECT:
+                action.status = IsolationStatus.REJECTED
+                action.approved_by = resume_payload.approver
+                action.approval_timestamp = resume_payload.decided_at
+                
+                # Create rejection record
+                approval = Approval(
+                    approval_id=f"apr-{action.action_id}",
+                    request_id=action.approval_id or action.action_id,
+                    status=ApprovalStatus.REJECTED,
+                    decision_reason=decision.reason,
+                    approved_by=resume_payload.approver,
+                    approver_role=resume_payload.approver_role,
+                    decided_at=resume_payload.decided_at,
+                    ip_address=resume_payload.ip_address
+                )
+                state.approvals.append(approval)
+                
+            elif decision.decision == ActionDecision.MODIFY:
+                # Apply modifications
+                if "method" in decision.modifications:
+                    action.method = IsolationMethod(decision.modifications["method"])
+                if "quarantine_sg" in decision.modifications:
+                    action.quarantine_security_group = decision.modifications["quarantine_sg"]
+                
+                # Still mark as approved after modifications
+                action.status = IsolationStatus.APPROVED
+                action.approved_by = resume_payload.approver
+                action.approval_timestamp = resume_payload.decided_at
+                
+                approval = Approval(
+                    approval_id=f"apr-{action.action_id}",
+                    request_id=action.approval_id or action.action_id,
+                    status=ApprovalStatus.APPROVED,
+                    decision_reason=f"Modified and approved: {decision.reason}",
+                    approved_by=resume_payload.approver,
+                    approver_role=resume_payload.approver_role,
+                    decided_at=resume_payload.decided_at,
+                    modifications=decision.modifications,
+                    ip_address=resume_payload.ip_address
+                )
+                state.approvals.append(approval)
+        
+        return state
     
     async def execute(self, state: GraphState) -> GraphState:
-        """Request human approval for pending actions."""
+        """
+        Request human approval for pending actions using LangGraph interrupt.
+        
+        Flow:
+        1. Check if any actions require human approval
+        2. Auto-approve low-priority actions (not Crown Jewel, low blast radius)
+        3. If high-risk actions exist, call interrupt() to pause the graph
+        4. On resume, apply approval decisions from Command(resume=...)
+        """
+        from langgraph.types import interrupt
+        from ..models.approval import ApprovalResumePayload
+        
         state = state.transition_to(PipelinePhase.AWAITING_APPROVAL)
         
         pending_requests = []
         
+        # Create approval requests for all pending actions
         for action in state.isolation_actions:
             if action.status == IsolationStatus.PENDING_APPROVAL:
-                # Create approval request
                 request = self.approval_manager.create_request(
                     incident_id=state.incident.incident_id if state.incident else "",
                     action_type="isolation",
@@ -1249,30 +1557,19 @@ class HumanApprovalNode(BaseNode):
                     confidence_score=state.attacks[0].confidence_score if state.attacks else 0.5,
                     crown_jewels_involved=action.is_crown_jewel
                 )
-                
                 pending_requests.append(request)
                 action.approval_id = request.request_id
-                
-                # Send notification
-                if self.notifications:
-                    await self.notifications.send_approval_request(
-                        channel=NotificationChannel.SLACK,
-                        request_id=request.request_id,
-                        title=request.title,
-                        description=request.description,
-                        action_details=request.proposed_action
-                    )
         
-        # Update state
+        # Update state with pending approvals
         state = state.model_copy(update={
             "pending_approvals": pending_requests
         })
         
-        # For demo: auto-approve non-crown-jewel actions
-        # In production, this would be an interrupt point
+        # Auto-approve low-priority actions (not Crown Jewel, not high blast radius)
         for action in state.isolation_actions:
-            if action.status == IsolationStatus.PENDING_APPROVAL and not action.is_crown_jewel:
-                # Auto-approve for demo
+            if (action.status == IsolationStatus.PENDING_APPROVAL and 
+                not action.is_crown_jewel):
+                # Auto-approve non-crown-jewel actions
                 approval = self.approval_manager.approve(
                     request_id=action.approval_id,
                     approved_by="system-auto",
@@ -1284,17 +1581,120 @@ class HumanApprovalNode(BaseNode):
                     action.approval_timestamp = approval.decided_at
                     state.approvals.append(approval)
         
-        # Audit log
-        audit_log = self.create_audit_log(
-            action=AuditAction.APPROVAL_REQUESTED,
-            description=f"Created {len(pending_requests)} approval requests",
-            incident_id=state.incident.incident_id if state.incident else None,
-            metadata={
-                "request_count": len(pending_requests),
-                "crown_jewel_requests": sum(1 for r in pending_requests if r.crown_jewels_involved)
-            }
-        )
-        state = state.add_audit_log(audit_log)
+        # Check if we need to interrupt for high-risk actions
+        if self._requires_interrupt(state):
+            # Build the interrupt payload
+            payload = self._build_interrupt_payload(state)
+            
+            # Log the interrupt request
+            audit_log = self.create_audit_log(
+                action=AuditAction.APPROVAL_REQUESTED,
+                description=f"Interrupt requested for {len([a for a in state.isolation_actions if a.status == IsolationStatus.PENDING_APPROVAL])} pending approval(s)",
+                incident_id=state.incident.incident_id if state.incident else None,
+                metadata={
+                    "interrupt_id": payload.interrupt_id,
+                    "crown_jewel_actions": len([a for a in state.isolation_actions if a.is_crown_jewel]),
+                    "blast_radius": payload.risk_assessment.get("blast_radius_percent", 0)
+                }
+            )
+            state = state.add_audit_log(audit_log)
+            
+            # Store interrupt info in state for reference
+            state = state.model_copy(update={
+                "interrupt_payload": payload.model_dump()
+            })
+            
+            # Send notification to approvers
+            if self.notifications:
+                await self.notifications.send_approval_request(
+                    channel=NotificationChannel.SLACK,
+                    request_id=payload.interrupt_id,
+                    title=f"Approval Required: {state.incident.title if state.incident else 'Security Incident'}",
+                    description=payload.to_display_text(),
+                    action_details={"payload": payload.model_dump()}
+                )
+            
+            # Print approval prompt (for demo visibility)
+            print(f"\n{payload.to_display_text()}\n")
+            
+            if self.simulate_approval:
+                # SIMULATED APPROVAL MODE (for demos and tests)
+                # Auto-approve all Crown Jewel actions instead of real interrupt
+                from ..models.approval import ActionDecision, ActionApprovalDecision
+                
+                simulated_decisions = [
+                    ActionApprovalDecision(
+                        action_id=action["action_id"],
+                        decision=ActionDecision.APPROVE,
+                        reason="Simulated approval for demo/test"
+                    )
+                    for action in payload.proposed_actions
+                ]
+                
+                simulated_resume = ApprovalResumePayload(
+                    approver="demo-auto-approver@example.com",
+                    approver_role="Demo Auto-Approver",
+                    decisions=simulated_decisions,
+                    overall_comment="Automatically approved in simulation mode"
+                )
+                
+                # Apply simulated decisions
+                state = self._apply_resume_decisions(state, simulated_resume)
+                
+                # Audit log for simulated approval
+                audit_log = self.create_audit_log(
+                    action=AuditAction.APPROVAL_GRANTED,
+                    description=f"Simulated approval (demo mode) for {len(simulated_decisions)} actions",
+                    incident_id=state.incident.incident_id if state.incident else None,
+                    metadata={
+                        "approver": simulated_resume.approver,
+                        "mode": "simulated",
+                        "decisions": [d.model_dump() for d in simulated_resume.decisions]
+                    }
+                )
+                state = state.add_audit_log(audit_log)
+            else:
+                # REAL INTERRUPT MODE - this pauses execution and waits for resume
+                # The resume value should be an ApprovalResumePayload
+                resume_value = interrupt(payload.model_dump())
+                
+                # When we resume, resume_value contains the approval decisions
+                if resume_value:
+                    # Parse the resume payload
+                    if isinstance(resume_value, dict):
+                        resume_payload = ApprovalResumePayload.model_validate(resume_value)
+                    else:
+                        resume_payload = resume_value
+                    
+                    # Apply the decisions
+                    state = self._apply_resume_decisions(state, resume_payload)
+                    
+                    # Audit log for resume
+                    audit_log = self.create_audit_log(
+                        action=AuditAction.APPROVAL_GRANTED if resume_payload.all_approved() else AuditAction.APPROVAL_REJECTED,
+                        description=f"Approval resumed by {resume_payload.approver}",
+                        incident_id=state.incident.incident_id if state.incident else None,
+                        metadata={
+                            "approver": resume_payload.approver,
+                            "approver_role": resume_payload.approver_role,
+                            "decisions": [d.model_dump() for d in resume_payload.decisions],
+                            "all_approved": resume_payload.all_approved(),
+                            "ip_address": resume_payload.ip_address
+                        }
+                    )
+                    state = state.add_audit_log(audit_log)
+        else:
+            # No interrupt needed, just log
+            audit_log = self.create_audit_log(
+                action=AuditAction.APPROVAL_REQUESTED,
+                description=f"Auto-approved {len(pending_requests)} low-priority actions",
+                incident_id=state.incident.incident_id if state.incident else None,
+                metadata={
+                    "request_count": len(pending_requests),
+                    "auto_approved": True
+                }
+            )
+            state = state.add_audit_log(audit_log)
         
         return state
 
@@ -1331,34 +1731,9 @@ class IsolateNode(BaseNode):
                 action.result_details = {"mode": "dry_run", "would_execute": True}
                 continue
             
-            # Execute isolation
+            # Execute isolation - dispatch by asset type
             try:
-                result = None
-                
-                if action.method == IsolationMethod.SECURITY_GROUP:
-                    if self.aws:
-                        result = await self.aws.apply_quarantine_sg(
-                            instance_id=action.target_asset_id,
-                            quarantine_sg_id=action.quarantine_security_group,
-                            original_sg_ids=action.original_security_groups
-                        )
-                    else:
-                        # Mock result for demo
-                        result = type('MockResult', (), {
-                            'success': True,
-                            'details': {'mocked': True}
-                        })()
-                
-                elif action.method == IsolationMethod.SSM_FIREWALL:
-                    if self.aws:
-                        result = await self.aws.ssm_isolate_host(
-                            instance_id=action.target_asset_id
-                        )
-                    else:
-                        result = type('MockResult', (), {
-                            'success': True,
-                            'details': {'mocked': True}
-                        })()
+                result = await self._execute_isolation_by_type(action)
                 
                 if result and result.success:
                     action.status = IsolationStatus.COMPLETED
@@ -1391,6 +1766,67 @@ class IsolateNode(BaseNode):
         state = state.add_audit_log(audit_log)
         
         return state
+    
+    async def _execute_isolation_by_type(self, action: IsolationAction):
+        """
+        Execute isolation based on asset type.
+        
+        Dispatches to appropriate isolation method:
+        - EC2: Security group swap or SSM firewall
+        - Secrets Manager: Resource policy restriction
+        - IAM Role: Deny policy attachment
+        - Other: Generic isolation attempt
+        """
+        asset_type = action.target_asset_type.lower()
+        
+        # Mock result class for when no adapter is available
+        MockResult = type('MockResult', (), {'success': True, 'details': {'mocked': True}})
+        
+        if asset_type in ('ec2', 'instance'):
+            # EC2 instance isolation
+            if action.method == IsolationMethod.SECURITY_GROUP:
+                if self.aws:
+                    return await self.aws.apply_quarantine_sg(
+                        instance_id=action.target_asset_id,
+                        quarantine_sg_id=action.quarantine_security_group,
+                        original_sg_ids=action.original_security_groups
+                    )
+                return MockResult()
+            
+            elif action.method == IsolationMethod.SSM_FIREWALL:
+                if self.aws:
+                    return await self.aws.ssm_isolate_host(
+                        instance_id=action.target_asset_id
+                    )
+                return MockResult()
+        
+        elif asset_type in ('secrets_manager', 'secret'):
+            # Secrets Manager isolation
+            if self.aws:
+                return await self.aws.isolate_secrets_manager(
+                    secret_id=action.target_asset_id,
+                    disable_rotation=True,
+                    restrict_policy=True
+                )
+            return MockResult()
+        
+        elif asset_type in ('iam_role', 'role'):
+            # IAM role isolation
+            if self.aws:
+                return await self.aws.isolate_iam_role(
+                    role_name=action.target_asset_id
+                )
+            return MockResult()
+        
+        else:
+            # Fallback: try security group isolation for unknown types
+            if action.method == IsolationMethod.SECURITY_GROUP and self.aws:
+                return await self.aws.apply_quarantine_sg(
+                    instance_id=action.target_asset_id,
+                    quarantine_sg_id=action.quarantine_security_group,
+                    original_sg_ids=action.original_security_groups
+                )
+            return MockResult()
 
 
 class NotifyNode(BaseNode):

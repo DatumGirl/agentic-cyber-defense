@@ -21,7 +21,6 @@ graph TB
     end
 
     subgraph "Processing Layer"
-        LAMBDA[Lambda Triggers]
         ECS[ECS Fargate Workers]
     end
 
@@ -64,7 +63,6 @@ graph TB
 
     subgraph "State Management"
         DDB[(DynamoDB Checkpoints)]
-        CACHE[ElastiCache]
     end
 
     GD --> EB
@@ -73,8 +71,7 @@ graph TB
     EDR --> SQS
 
     EB --> SQS
-    SQS --> LAMBDA
-    LAMBDA --> ECS
+    SQS --> ECS
 
     ECS --> INGEST
     INGEST --> DETECT
@@ -106,7 +103,6 @@ graph TB
     NOTIFY --> PD
 
     APPROVE --> DDB
-    INGEST --> CACHE
 ```
 
 ## LangGraph State Machine
@@ -227,11 +223,6 @@ graph TB
             ECS2[ECS Fargate - Worker 2]
             ECS3[ECS Fargate - Worker N]
         end
-        
-        subgraph "Private Subnets - Data"
-            RDS[(Aurora PostgreSQL)]
-            ELASTICACHE[ElastiCache Redis]
-        end
     end
     
     subgraph "Event Sources"
@@ -244,18 +235,17 @@ graph TB
         EVENTBRIDGE[EventBridge]
         SQS_MAIN[SQS - Main Queue]
         SQS_DLQ[SQS - Dead Letter]
-        LAMBDA_TRIGGER[Lambda - Trigger]
         SNS[SNS - Notifications]
     end
     
     subgraph "AI/ML Services"
-        BEDROCK[Bedrock - Claude]
+        BEDROCK[Bedrock - Claude 5.5]
     end
     
     subgraph "Storage"
         S3_ARTIFACTS[S3 - Artifacts]
         S3_LOGS[S3 - Logs]
-        DDB_STATE[(DynamoDB - State)]
+        DDB_STATE[(DynamoDB - State/Checkpoints)]
     end
     
     subgraph "Security"
@@ -269,14 +259,11 @@ graph TB
     SECURITYHUB --> EVENTBRIDGE
     
     EVENTBRIDGE --> SQS_MAIN
-    SQS_MAIN --> LAMBDA_TRIGGER
-    LAMBDA_TRIGGER --> ECS1
+    SQS_MAIN --> ECS1
     
     SQS_MAIN --> SQS_DLQ
     
     ECS1 --> BEDROCK
-    ECS1 --> RDS
-    ECS1 --> ELASTICACHE
     ECS1 --> DDB_STATE
     ECS1 --> SNS
     ECS1 --> S3_ARTIFACTS
@@ -300,13 +287,12 @@ graph TB
 
 **Components**:
 - **EventBridge**: Routes events based on source and severity
-- **SQS Queues**: Buffers events with dead-letter queues for failures
-- **Lambda Triggers**: Lightweight triggers to spawn ECS tasks
+- **SQS Queues**: Buffers events with dead-letter queues for failures, directly triggers ECS tasks
 
 **Cost Optimization**:
 - SQS provides natural batching
 - EventBridge rules filter low-priority events
-- Lambda cold starts avoided with provisioned concurrency for critical paths
+- ECS Fargate scales automatically based on queue depth (no cold starts like Lambda)
 
 **Latency Budget**: < 500ms from event to worker spawn
 
@@ -387,34 +373,95 @@ flowchart TD
 - Structured output validation
 - No direct log-to-prompt injection
 
-### 5. Human-in-the-Loop
+### 5. Human-in-the-Loop (LangGraph Interrupt)
 
-**Purpose**: Maintain human oversight for critical decisions.
+**Purpose**: Maintain human oversight for critical decisions using LangGraph's native interrupt mechanism.
+
+**Implementation**: Uses `langgraph.types.interrupt()` and `Command(resume=...)` for true graph pause/resume.
 
 ```mermaid
 sequenceDiagram
     participant Agent as LangGraph Agent
     participant CP as Checkpoint Store
-    participant Notify as Notification
+    participant Notify as Slack/PagerDuty
     participant Human as Security Analyst
     
     Agent->>Agent: Detect Crown Jewel Action
-    Agent->>CP: Save State (interrupt)
+    Agent->>Agent: Build InterruptPayload
+    
+    Note right of Agent: Payload includes:<br/>- Incident summary<br/>- Attack graph highlights<br/>- Proposed actions<br/>- Risk assessment
+    
+    Agent->>CP: Checkpoint State
     Agent->>Notify: Send Approval Request
+    Agent->>Agent: interrupt(payload)
     
-    Note over Agent: Pipeline Paused
+    Note over Agent: Pipeline Paused<br/>Waiting for Command(resume=...)
     
-    Human->>Notify: Review & Approve
-    Notify->>Agent: Resume Signal
-    Agent->>CP: Load State
+    Human->>Notify: Review Payload
+    Human->>Human: Make Decision
+    
+    alt Approve
+        Human->>Agent: Command(resume=ApprovalResumePayload)
+        Note right of Human: Contains:<br/>- approver identity<br/>- decisions per action<br/>- optional modifications
+    else Reject
+        Human->>Agent: Command(resume=RejectPayload)
+    else Timeout
+        Note over Agent: Escalation triggered
+    end
+    
+    Agent->>CP: Resume from Checkpoint
+    Agent->>Agent: Apply Decisions
     Agent->>Agent: Continue Pipeline
 ```
 
+**InterruptPayload Structure**:
+```python
+InterruptPayload(
+    incident_id="INC-2024-001",
+    incident_summary={...},      # Type, priority, timeline
+    attack_summary=[...],        # MITRE ATT&CK mapping
+    attack_graph_highlights={    # Blast radius, compromised assets
+        "blast_radius_percent": 0.75,
+        "crown_jewels_at_risk": 2
+    },
+    proposed_actions=[           # Actions needing approval
+        {"action_id": "iso-001", "target": "db-prod", "is_crown_jewel": True}
+    ],
+    risk_assessment={...},
+    timeout_minutes=30,
+    escalation_contacts=["security-team@example.com"]
+)
+```
+
+**ApprovalResumePayload Structure**:
+```python
+ApprovalResumePayload(
+    approver="analyst@example.com",
+    approver_role="Senior Security Analyst",
+    decisions=[
+        ActionApprovalDecision(
+            action_id="iso-001",
+            decision="approve",  # or "reject", "modify"
+            reason="Confirmed threat"
+        )
+    ],
+    ip_address="10.0.0.100"  # For audit
+)
+```
+
 **Approval Triggers**:
-- Crown Jewel assets involved
-- Blast radius > 70%
-- Confidence < 70%
-- Policy violations detected
+- Crown Jewel assets involved → **always interrupt**
+- Blast radius > 70% → **interrupt**
+- Confidence < 70% → **interrupt**
+- Policy violations detected → **interrupt**
+- Low-priority actions → **auto-approve, no interrupt**
+
+**Checkpointer Options**:
+| Environment | Checkpointer | Package |
+|-------------|--------------|---------|
+| Local/Dev | MemorySaver | langgraph |
+| AWS Prod | DynamoDB | langgraph-checkpoint-dynamodb |
+| AWS Prod (alt) | PostgreSQL | langgraph-checkpoint-postgres |
 
 ### 6. Data Layer (Databricks)
 

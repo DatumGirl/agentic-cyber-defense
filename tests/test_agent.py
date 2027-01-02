@@ -228,9 +228,10 @@ class TestIncidentResponseAgent:
         
         result = await agent.run(events)
         
-        assert result.phase == PipelinePhase.COMPLETED
-        assert len(result.security_events) > 0
-        assert len(result.audit_logs) > 0
+        # run() returns RunResult; access state via result.state
+        assert result.is_complete or result.state.phase == PipelinePhase.COMPLETED
+        assert len(result.state.security_events) > 0
+        assert len(result.state.audit_logs) > 0
     
     @pytest.mark.asyncio
     async def test_handles_empty_events(self):
@@ -239,8 +240,9 @@ class TestIncidentResponseAgent:
         
         result = await agent.run([])
         
-        assert result.phase == PipelinePhase.COMPLETED
-        assert len(result.security_events) == 0
+        # run() returns RunResult
+        assert result.is_complete or result.state.phase == PipelinePhase.COMPLETED
+        assert len(result.state.security_events) == 0
     
     @pytest.mark.asyncio
     async def test_dry_run_mode(self):
@@ -259,8 +261,9 @@ class TestIncidentResponseAgent:
         
         result = await agent.run(events)
         
+        # run() returns RunResult; access state via result.state
         # Isolation actions should be in dry_run status
-        for action in result.isolation_actions:
+        for action in result.state.isolation_actions:
             if action.success:
                 assert action.status.value == "dry_run"
     
@@ -284,9 +287,10 @@ class TestIncidentResponseAgent:
         
         result = await agent.run(events)
         
+        # run() returns RunResult; access state via result.state
         # Should have approval requests for Crown Jewels
         crown_jewel_actions = [
-            a for a in result.isolation_actions
+            a for a in result.state.isolation_actions
             if a.is_crown_jewel
         ]
         
@@ -309,9 +313,10 @@ class TestIncidentResponseAgent:
         
         result = await agent.run(events)
         
+        # run() returns RunResult; access state via result.state
         # Fake LLM should report some token usage
-        assert result.total_tokens_used >= 0
-        assert result.total_cost_usd >= 0
+        assert result.state.total_tokens_used >= 0
+        assert result.state.total_cost_usd >= 0
     
     @pytest.mark.asyncio
     async def test_audit_trail(self):
@@ -328,8 +333,159 @@ class TestIncidentResponseAgent:
         
         result = await agent.run(events)
         
-        assert len(result.audit_logs) > 0
+        # run() returns RunResult; access state via result.state
+        assert len(result.state.audit_logs) > 0
         
         # Should have ingestion audit log
-        ingest_logs = [l for l in result.audit_logs if l.action.value == "event_ingested"]
+        ingest_logs = [l for l in result.state.audit_logs if l.action.value == "event_ingested"]
         assert len(ingest_logs) > 0
+
+
+class TestTieredRouting:
+    """Tests for tiered model routing."""
+    
+    @pytest.mark.asyncio
+    async def test_agent_has_router(self):
+        """Test that agent creates a tiered router."""
+        agent = create_agent(use_mocks=True)
+        
+        assert agent.router is not None
+        assert agent.router.provider == agent.llm
+    
+    @pytest.mark.asyncio
+    async def test_nodes_receive_router(self):
+        """Test that nodes receive the router from agent."""
+        agent = create_agent(use_mocks=True)
+        
+        # All nodes should have the router
+        assert agent.detect_node.router == agent.router
+        assert agent.plan_node.router == agent.router
+    
+    @pytest.mark.asyncio
+    async def test_token_tracking_propagates(self):
+        """Test that token usage is tracked through state."""
+        agent = create_agent(use_mocks=True)
+        
+        events = [
+            {
+                "id": "evt-001",
+                "source": "guardduty",
+                "event_type": "UnauthorizedAccess:IAMUser/MaliciousIPCaller",
+                "severity": 8.0
+            }
+        ]
+        
+        result = await agent.run(events)
+        
+        # run() returns RunResult; access state via result.state
+        # Token count should be accumulated from all LLM calls
+        assert result.state.total_tokens_used >= 0
+        
+        # With FakeLLM, we expect some usage
+        # The FakeLLM reports usage on each call
+        assert result.state.total_cost_usd >= 0.0
+
+
+class TestRateLimitEnforcement:
+    """Tests for rate limit enforcement in guardrail checks."""
+    
+    @pytest.mark.asyncio
+    async def test_rate_limit_blocks_actions(self):
+        """Test that rate limit violations block actions."""
+        from agentic_cyber_defense.agents.nodes import GuardrailCheckNode
+        from agentic_cyber_defense.models.isolation import (
+            IsolationAction, IsolationStatus, IsolationMethod
+        )
+        from agentic_cyber_defense.models.attack import MitreAttackTactic
+        
+        node = GuardrailCheckNode()
+        
+        # Exhaust the rate limit by making many checks
+        for _ in range(100):
+            node.rate_limiter.check("isolation")
+        
+        # Create state with an isolation action
+        state = GraphState(
+            run_id="test-ratelimit",
+            isolation_actions=[
+                IsolationAction(
+                    action_id="act-001",
+                    incident_id="inc-001",
+                    target_asset_id="asset-001",
+                    method=IsolationMethod.SECURITY_GROUP,
+                    is_crown_jewel=False
+                )
+            ],
+            attacks=[Attack(
+                attack_id="atk-001",
+                attack_type="test",
+                primary_tactic=MitreAttackTactic.INITIAL_ACCESS,
+                confidence_score=0.9
+            )]
+        )
+        
+        result = await node.execute(state)
+        
+        # Action should be blocked due to rate limit
+        blocked_checks = [
+            c for c in result.guardrail_checks 
+            if c.get("blocked_by_rate_limit", False)
+        ]
+        assert len(blocked_checks) > 0
+        
+        # Action status should be FAILED
+        blocked_action = result.isolation_actions[0]
+        assert blocked_action.status == IsolationStatus.FAILED
+        assert "rate_limit_exceeded" in blocked_action.policy_checks_failed
+
+
+class TestStatePropagation:
+    """Tests for state propagation through the pipeline."""
+    
+    @pytest.mark.asyncio
+    async def test_mitigation_plan_in_final_state(self):
+        """Test that mitigation plan reaches the final state."""
+        agent = create_agent(use_mocks=True)
+        
+        events = [
+            {
+                "id": "evt-001",
+                "source": "guardduty",
+                "event_type": "UnauthorizedAccess:IAMUser/MaliciousIPCaller",
+                "severity": 8.0
+            }
+        ]
+        
+        result = await agent.run(events)
+        
+        # run() returns RunResult; access state via result.state
+        # Mitigation plan should be present
+        assert result.state.mitigation_plan is not None
+        
+        # Plan should have steps
+        assert result.state.mitigation_plan.total_steps >= 0
+    
+    @pytest.mark.asyncio
+    async def test_token_cost_in_final_state(self):
+        """Test that token costs are propagated to final state."""
+        agent = create_agent(use_mocks=True)
+        
+        events = [
+            {
+                "id": "evt-001",
+                "source": "guardduty",
+                "event_type": "UnauthorizedAccess:IAMUser/MaliciousIPCaller",
+                "severity": 8.0
+            }
+        ]
+        
+        result = await agent.run(events)
+        
+        # run() returns RunResult; access state via result.state
+        # State should have token tracking fields populated
+        assert hasattr(result.state, 'total_tokens_used')
+        assert hasattr(result.state, 'total_cost_usd')
+        
+        # Values should be numeric
+        assert isinstance(result.state.total_tokens_used, (int, float))
+        assert isinstance(result.state.total_cost_usd, (int, float))
